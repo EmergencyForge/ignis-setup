@@ -3,11 +3,13 @@
 /**
  * ignis Setup Script
  *
- * Lädt das Release-ZIP (oder cloned einen Branch), führt `composer install`
- * aus, schreibt die .env, lässt Phinx die DB-Migrations laufen und löscht
- * sich anschließend selbst. Der komplette Flow läuft in einem einzigen
- * POST-Request, damit die Session-Cookies konsistent bleiben — das UI
- * zeigt während der Wartezeit eine mehrstufige Progress-Animation.
+ * Entpackt das mitgelieferte App-Archiv (oder lädt das letzte Release von
+ * GitHub), schreibt die .env, lässt Phinx die DB-Migrationen laufen, trägt
+ * Domain, Basis-Pfad und Servername in intra_config ein und löscht sich
+ * anschließend selbst. Das Archiv enthält vendor/ bereits, Composer läuft
+ * nur im Entwicklermodus (?dev) für einen Git-Checkout. Der komplette Flow
+ * läuft in einem einzigen POST-Request, damit die Session-Cookies
+ * konsistent bleiben. Das UI zeigt währenddessen den Fortschritt.
  */
 
 // ── Debug / Error-Display ────────────────────────────────────────────
@@ -22,27 +24,44 @@ if (isset($_GET['debug'])) {
     ini_set('log_errors', '1');
 }
 
+// ── AJAX: Setup-Fortschritt abfragen ─────────────────────────────────
+// Der Setup-POST schreibt Fortschritt in ein Temp-File. Dieser Endpoint
+// liest es aus und gibt den Stand als JSON zurück. Er läuft vor
+// session_start(): Der laufende Setup-POST hält die Session gesperrt, und
+// nach dem Schreiben der .env würde der Re-Run-Schutz weiter unten greifen.
+if (($_GET['action'] ?? '') === 'progress') {
+    header('Content-Type: application/json');
+    $sid = (string) ($_COOKIE[session_name()] ?? '');
+    $progressFile = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ignis_setup_progress_' . $sid . '.json';
+    $data = preg_match('~^[a-zA-Z0-9,-]{22,256}$~', $sid) && is_file($progressFile)
+        ? @file_get_contents($progressFile)
+        : false;
+    echo $data ?: '{"phase":"waiting"}';
+    exit;
+}
+
 // Setup-Session lebt 4 h: deckt längere Recherche-Pausen zwischen den
 // Wizard-Schritten ab, ohne nach Abschluss noch lange offen zu sein.
 // `cookie_lifetime` wirkt clientseitig garantiert; `gc_maxlifetime` per
-// `ini_set` ist auf Shared-Hosting nicht immer respektiert — der
+// `ini_set` ist auf Shared-Hosting nicht immer respektiert, der
 // Token-Refresh weiter unten dient als Sicherheitsnetz für diesen Fall.
 $setupSessionLifetime = 4 * 60 * 60;
 ini_set('session.gc_maxlifetime', (string) $setupSessionLifetime);
 ini_set('session.cookie_lifetime', (string) $setupSessionLifetime);
 session_start();
 
-// ── Exception Handler — styled error page, secrets sanitized ────────
+// ── Exception Handler: styled error page, secrets sanitized ────────
 set_exception_handler(function (\Throwable $e) {
     $isDebug = isset($_GET['debug']);
     $message = $e->getMessage();
 
     // Sanitize secrets from message and trace
-    $secrets = ['DB_PASS', 'DISCORD_CLIENT_SECRET', 'APP_KEY'];
+    $secrets = ['DB_PASS', 'DISCORD_CLIENT_SECRET'];
     foreach ($secrets as $key) {
-        $val = $_ENV[$key] ?? $_POST[$key] ?? null;
-        if ($val && is_string($val) && strlen($val) > 2) {
-            $message = str_replace($val, '[REDACTED]', $message);
+        foreach ([$_ENV[$key] ?? null, $_POST[strtolower($key)] ?? null] as $val) {
+            if ($val && is_string($val) && strlen($val) > 2) {
+                $message = str_replace($val, '[REDACTED]', $message);
+            }
         }
     }
 
@@ -119,17 +138,17 @@ $devMode = isset($_GET['dev']);
 
 // ── Re-Run-Schutz: Lockfile + .env-Detection ────────────────────────
 // Wenn das Setup schon einmal erfolgreich gelaufen ist, lehnen wir
-// jeden weiteren Aufruf ab — egal ob setup.php noch existiert (z.B.
+// jeden weiteren Aufruf ab, egal ob setup.php noch existiert (z.B.
 // weil unlink() beim Self-Destruct fehlgeschlagen ist) oder erneut
 // hochgeladen wurde. Indikatoren in absteigender Stärke:
 //   1. `.setup-locked` Lockfile (definitiver Marker, vom Setup selbst
-//      geschrieben — sticht immer)
-//   2. existierende `.env` (Heuristik — wenn die schon liegt, ist das
+//      geschrieben, sticht immer)
+//   2. existierende `.env` (Heuristik, wenn die schon liegt, ist das
 //      System mindestens teil-installiert)
 //
 // Bypass: ?force_delete=confirm im Fehlerfall, ?dev=1 fuer Re-Setup
 // in der lokalen Entwicklung. ?force_unlock=<token> setzt das Lockfile
-// zurueck — Token muss der Operator aus den Server-Logs lesen.
+// zurueck, Token muss der Operator aus den Server-Logs lesen.
 $baseDir   = __DIR__;
 $lockFile  = $baseDir . '/.setup-locked';
 $envFile   = $baseDir . '/.env';
@@ -158,13 +177,13 @@ if ($alreadyInstalled && !isset($_GET['force_delete']) && !$devMode) {
     echo '<h1>Setup bereits abgeschlossen</h1>';
     echo '<p>Dieser Setup-Wizard wurde bereits ausgeführt. Ein erneuter Aufruf ist gesperrt, damit niemand die Datenbank versehentlich oder boeswillig zuruecksetzen kann.</p>';
     echo '<div class="box"><strong>Pflicht-Schritt:</strong><br>Bitte loesche <code>setup.php</code> jetzt manuell vom Webspace. Das Lockfile <code>.setup-locked</code> sollte ebenfalls geloescht werden, sobald setup.php weg ist.</div>';
-    echo '<p style="opacity:.7;font-size:.9em;">Falls du das System wirklich neu installieren willst: setup.php loeschen, ' . htmlspecialchars(basename($lockFile)) . ' loeschen, .env loeschen — oder Setup-Wizard erneut hochladen und mit <code>?force_unlock=&lt;TOKEN&gt;</code> aufrufen, wobei TOKEN der Inhalt des Lockfiles ist (per FTP/SSH lesbar).</p>';
+    echo '<p style="opacity:.7;font-size:.9em;">Falls du das System wirklich neu installieren willst: setup.php loeschen, ' . htmlspecialchars(basename($lockFile)) . ' loeschen, .env loeschen. Oder Setup-Wizard erneut hochladen und mit <code>?force_unlock=&lt;TOKEN&gt;</code> aufrufen, wobei TOKEN der Inhalt des Lockfiles ist (per FTP/SSH lesbar).</p>';
     echo '</body></html>';
     exit;
 }
 
 // ── CSRF-Token für das Setup ────────────────────────────────────────
-// Das Setup steht temporär öffentlich im Web — ohne Token könnte ein
+// Das Setup steht temporär öffentlich im Web, ohne Token könnte ein
 // fremder Request einen halbfertigen Install auslösen. Token wird per
 // Session gebunden und in allen POSTs erwartet.
 if (empty($_SESSION['setup_csrf'])) {
@@ -193,40 +212,36 @@ function freshCsrfToken(): string
 // ── Basis-Systemchecks ───────────────────────────────────────────────
 
 $phpVersion = phpversion();
-// ignis verlangt PHP 8.3 (composer.json: "php": ">=8.3") — Composer bricht
-// auf älteren Versionen mit einem kryptischen Plattform-Fehler ab, deshalb
-// blockiert das Setup hier früh und verständlich. CI-Baseline liegt auf 8.4.
+// Entspricht "php": ">=8.3" in der composer.json von ignis.
 $requiredPhpVersion = '8.3.0';
 $phpVersionOk = version_compare($phpVersion, $requiredPhpVersion, '>=');
 
 $execAvailable = function_exists('exec') && !in_array('exec', array_map('trim', explode(',', (string) ini_get('disable_functions'))), true);
 
+// Git braucht nur der Entwicklermodus (?dev) für einen Branch-Checkout.
 $gitAvailable = false;
-if ($execAvailable) {
+if ($devMode && $execAvailable) {
     $gitOutput = [];
     $gitReturnVar = 0;
     @exec('git --version 2>&1', $gitOutput, $gitReturnVar);
     $gitAvailable = ($gitReturnVar === 0);
 }
 
-// PHP-Extension-Check. Jede Extension hat eine Begründung warum intraRP
-// sie braucht — der Screen zeigt das als Tooltip, damit der User weiß
-// *warum* `intl` oder `gd` fehlt.
+// PHP-Extension-Check. Die Liste entspricht REQUIRED_EXTENSIONS im
+// Health-Check von ignis (src/Http/Controllers/Api/HealthController.php).
+// Der Zweck steht in der Detailansicht, damit klar ist, wofür sie fehlt.
 $requiredExtensions = [
-    'pdo'       => 'Datenbank-Verbindung (PDO-Basis)',
-    'pdo_mysql' => 'MySQL-Treiber',
-    'mbstring'  => 'String-Handling (Twig, OAuth2)',
+    'curl'      => 'HTTPS-Anfragen (GitHub, Discord)',
+    'fileinfo'  => 'Upload-Prüfung (MIME-Type)',
+    'gd'        => 'Bildbearbeitung und PDF-Erzeugung',
+    'intl'      => 'Formatierung und Validierung',
+    'json'      => 'JSON-Verarbeitung',
+    'mbstring'  => 'Zeichenketten (UTF-8)',
     'openssl'   => 'HTTPS, OAuth2-Tokens',
-    'fileinfo'  => 'Upload-Validierung (MIME-Type)',
-    'dom'       => 'XML/HTML-Parser (Twig, dompdf)',
-    'xml'       => 'XML-Parser',
-    'json'      => 'JSON-Serialisierung',
-    'session'   => 'Benutzer-Sessions',
-    'intl'      => 'Internationalisierung (Validation, Formatierung)',
-    'zip'       => 'Release-ZIP entpacken',
-    'curl'      => 'HTTPS-Downloads (GitHub, Discord)',
-    'filter'    => 'Input-Validierung',
-    'ctype'     => 'String-Validierung',
+    'pdo'       => 'Datenbank-Verbindung',
+    'pdo_mysql' => 'MySQL-/MariaDB-Treiber',
+    'xml'       => 'XML-Verarbeitung',
+    'zip'       => 'App-Archiv entpacken',
 ];
 $extensionStatus = [];
 $missingRequired = [];
@@ -236,17 +251,6 @@ foreach ($requiredExtensions as $ext => $purpose) {
     if (!$loaded) {
         $missingRequired[] = $ext;
     }
-}
-
-// GD ODER Imagick — PDF-Rendering braucht eins von beiden
-$hasGd = extension_loaded('gd');
-$hasImagick = extension_loaded('imagick');
-$extensionStatus['gd/imagick'] = [
-    'ok'      => $hasGd || $hasImagick,
-    'purpose' => 'PDF-Generierung (dompdf) — ' . ($hasGd ? 'gd aktiv' : ($hasImagick ? 'imagick aktiv' : 'FEHLT')),
-];
-if (!($hasGd || $hasImagick)) {
-    $missingRequired[] = 'gd/imagick';
 }
 
 $allExtensionsOk = empty($missingRequired);
@@ -295,15 +299,20 @@ $curlAvailable = function_exists('curl_init');
 $allowUrlFopen = (bool) ini_get('allow_url_fopen');
 
 /**
- * Mitgeliefertes Release-Archiv neben setup.php suchen (Install-Package).
- * Liegt ein ignis-*.zip / intraRP-*.zip im selben Verzeichnis, wird es
- * direkt entpackt — kein GitHub-Download nötig. Bei mehreren Treffern
- * gewinnt alphabetisch das letzte (= höchste Version).
+ * Mitgeliefertes App-Archiv neben setup.php suchen (Install-Package).
+ * Liegt ein ignis-*.zip im selben Verzeichnis, wird es direkt entpackt,
+ * ohne GitHub-Download. Das Install-Package selbst (*-install.zip) ist kein
+ * App-Archiv und wird übersprungen. intraRP-*.zip zählt nur noch als
+ * Altlast, wenn kein ignis-*.zip da ist. Bei mehreren Treffern gewinnt die
+ * höchste Version.
  */
 function findBundledArchive(): ?string
 {
     foreach (['ignis-*.zip', 'intraRP-*.zip'] as $pattern) {
-        $matches = glob(__DIR__ . DIRECTORY_SEPARATOR . $pattern);
+        $matches = array_filter(
+            glob(__DIR__ . DIRECTORY_SEPARATOR . $pattern) ?: [],
+            fn (string $f) => !str_ends_with($f, '-install.zip')
+        );
         if (!empty($matches)) {
             sort($matches, SORT_NATURAL);
             return end($matches);
@@ -314,7 +323,7 @@ function findBundledArchive(): ?string
 
 $bundledArchive = findBundledArchive();
 
-// Writable-Check auf das Verzeichnis in dem setup.php liegt — dort wird
+// Writable-Check auf das Verzeichnis in dem setup.php liegt, dort wird
 // die .env geschrieben und das ZIP extrahiert. Wenn das nicht writable
 // ist, kann das Setup sofort scheitern, ohne vorher 100MB runterzuladen.
 $setupDir = __DIR__;
@@ -441,7 +450,7 @@ function httpGet(string $url, ?string $saveTo = null, int $timeout = 30, array $
     return ['ok' => true, 'body' => $result];
 }
 
-// Defaults für BASE_PATH / DOMAIN
+// Vorschläge für Domain und Basis-Pfad (landen in intra_config)
 $defaultDomain = $_SERVER['HTTP_HOST'] ?? 'localhost';
 $scriptDir = dirname($_SERVER['SCRIPT_NAME'] ?? '/');
 $defaultBasePath = ($scriptDir === '/' || $scriptDir === '\\') ? '/' : rtrim($scriptDir, '/\\') . '/';
@@ -461,9 +470,9 @@ function formatEnvValue(string $value): string
     return '"' . $value . '"';
 }
 
-// Das Setup log-buffert Fehler in der Session statt in einer Datei, die
+// Das Setup sammelt Fehlerdetails in der Session statt in einer Datei, die
 // nach erfolgreichem Setup liegenbleiben könnte und ggf. Credentials/Pfade
-// leaked. Bei `?debug` werden die Einträge unten im UI angezeigt.
+// leaked. Mit `?debug` zeigt die Seite die Einträge an.
 function setupLog(string $message): void
 {
     if (!isset($_SESSION['setup_log'])) {
@@ -472,7 +481,7 @@ function setupLog(string $message): void
     $_SESSION['setup_log'][] = '[' . date('Y-m-d H:i:s') . '] ' . $message;
 }
 
-// Validator für Custom-Branch-Namen. Whitelist statt escapeshellarg:
+// Validator für Branch-Namen (nur ?dev). Whitelist statt escapeshellarg:
 // escapeshellarg schützt vor Injection, erlaubt aber weiterhin exotische
 // Zeichen die Git verwirren würden.
 function isValidBranchName(string $name): bool
@@ -481,38 +490,23 @@ function isValidBranchName(string $name): bool
         && !str_contains($name, '..');
 }
 
-// BASE_PATH muss ein absoluter HTTP-Pfad sein. Regex verhindert Traversal
-// und Shell-Metazeichen in der .env.
+// BASE_PATH muss ein absoluter HTTP-Pfad sein. Die Regex verhindert
+// Traversal und Sonderzeichen im Wert für intra_config.
 function isValidBasePath(string $path): bool
 {
     return (bool) preg_match('~^/[a-zA-Z0-9._/\\-]*$~', $path)
         && !str_contains($path, '..');
 }
 
-// Domain — keine Schemes, kein Pfad, erlaubte Zeichen
+// Domain, keine Schemes, kein Pfad, erlaubte Zeichen
 function isValidDomain(string $domain): bool
 {
     return (bool) preg_match('~^[a-zA-Z0-9.\\-]{1,253}(:[0-9]{1,5})?$~', $domain);
 }
 
-// ── AJAX: Setup-Fortschritt abfragen ─────────────────────────────────
-// Der Setup-POST schreibt Fortschritt in ein Temp-File. Dieses Endpoint
-// liest es aus und gibt den aktuellen Stand als JSON zurück.
-if (($_GET['action'] ?? '') === 'progress') {
-    header('Content-Type: application/json');
-    $progressFile = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'intrarp_setup_progress_' . session_id() . '.json';
-    if (file_exists($progressFile)) {
-        $data = @file_get_contents($progressFile);
-        echo $data ?: '{"phase":"waiting"}';
-    } else {
-        echo '{"phase":"waiting"}';
-    }
-    exit;
-}
-
 // ── Progress-Helper ─────────────────────────────────────────────────
 function writeProgress(string $phase, string $detail = '', int $percent = 0): void {
-    $file = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'intrarp_setup_progress_' . session_id() . '.json';
+    $file = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ignis_setup_progress_' . session_id() . '.json';
     $data = json_encode([
         'phase'   => $phase,
         'detail'  => $detail,
@@ -523,7 +517,7 @@ function writeProgress(string $phase, string $detail = '', int $percent = 0): vo
 }
 
 function cleanupProgress(): void {
-    $file = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'intrarp_setup_progress_' . session_id() . '.json';
+    $file = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ignis_setup_progress_' . session_id() . '.json';
     @unlink($file);
 }
 
@@ -540,7 +534,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'test_
         exit;
     }
     if (hitRateLimit()) {
-        echo json_encode(['success' => false, 'message' => 'Zu viele Anfragen — bitte kurz warten.']);
+        echo json_encode(['success' => false, 'message' => 'Zu viele Anfragen, bitte kurz warten.']);
         exit;
     }
 
@@ -566,11 +560,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'test_
     } catch (PDOException $e) {
         $msg = $e->getMessage();
         if (str_contains($msg, 'Access denied')) {
-            $msg = 'Zugriff verweigert – Benutzername oder Passwort falsch.';
+            $msg = 'Zugriff verweigert: Benutzername oder Passwort falsch.';
         } elseif (str_contains($msg, 'Unknown database')) {
             $msg = 'Die Datenbank "' . htmlspecialchars($name) . '" existiert nicht.';
         } elseif (str_contains($msg, 'Connection refused') || str_contains($msg, 'No such file or directory')) {
-            $msg = 'Verbindung zum Host "' . htmlspecialchars($host) . '" fehlgeschlagen – Server nicht erreichbar.';
+            $msg = 'Verbindung zum Host "' . htmlspecialchars($host) . '" fehlgeschlagen, Server nicht erreichbar.';
         } elseif (str_contains($msg, 'getaddrinfo') || str_contains($msg, 'Name or service not known')) {
             $msg = 'Der Host "' . htmlspecialchars($host) . '" konnte nicht aufgelöst werden.';
         }
@@ -582,7 +576,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'test_
 // ── AJAX: Discord Credentials testen ─────────────────────────────────
 // Probe gegen den /oauth2/token-Endpoint mit Client-Credentials-Grant.
 // Discord gibt hier entweder ein Token oder einen sauberen Fehler
-// (invalid_client) zurück — reicht völlig aus, um falsche Credentials
+// (invalid_client) zurück, reicht völlig aus, um falsche Credentials
 // abzufangen, bevor der User das Setup durchzieht.
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'test_discord') {
     header('Content-Type: application/json');
@@ -596,7 +590,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'test_
         exit;
     }
     if (hitRateLimit()) {
-        echo json_encode(['success' => false, 'message' => 'Zu viele Anfragen — bitte kurz warten.']);
+        echo json_encode(['success' => false, 'message' => 'Zu viele Anfragen, bitte kurz warten.']);
         exit;
     }
 
@@ -613,7 +607,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'test_
     }
 
     if (!function_exists('curl_init')) {
-        echo json_encode(['success' => true, 'message' => 'Format gültig. cURL nicht verfügbar — Live-Test übersprungen.']);
+        echo json_encode(['success' => true, 'message' => 'Format gültig. cURL nicht verfügbar, Live-Test übersprungen.']);
         exit;
     }
 
@@ -658,7 +652,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'test_
     exit;
 }
 
-// ── force_delete — manueller Self-Destruct bei Fehlerzuständen ───────
+// ── force_delete: manueller Self-Destruct bei Fehlerzuständen ───────
 if (isset($_GET['force_delete']) && $_GET['force_delete'] === 'confirm') {
     $setupFile = __FILE__;
     @unlink($setupFile);
@@ -674,7 +668,7 @@ if (isset($_GET['force_delete']) && $_GET['force_delete'] === 'confirm') {
 $errors = [];
 $success = [];
 $downloadMethodOk = $curlAvailable || $allowUrlFopen;
-// Mit mitgeliefertem Archiv ist kein Download nötig — die fehlende
+// Mit mitgeliefertem Archiv ist kein Download nötig, die fehlende
 // Download-Methode blockiert das Setup dann nicht.
 $canProceed = $phpVersionOk
     && ($downloadMethodOk || $bundledArchive !== null)
@@ -691,65 +685,62 @@ if (!$allExtensionsOk) {
     setupLog('Fehlende PHP-Extensions: ' . implode(', ', $missingRequired));
 }
 if (!$setupDirWritable) {
-    $errors[] = 'Das Setup-Verzeichnis ist nicht beschreibbar — ZIP/.env können nicht geschrieben werden.';
+    $errors[] = 'Das Setup-Verzeichnis ist nicht beschreibbar, ZIP und .env können nicht geschrieben werden.';
     setupLog('Setup-Dir nicht writable: ' . $setupDir);
 }
 
 $isAjaxSetup = ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_SERVER['HTTP_X_SETUP_AJAX']));
 
 /**
- * Versucht GitHub-API → bei 403 (Rate-Limit) Fallback via Redirect-Parse
- * von github.com/<owner>/<repo>/releases/latest, das ohne Auth die Tag
- * in der Location-Header zurückgibt.
+ * Sucht die neueste Version mit App-Archiv, Betas eingeschlossen.
+ * /releases/latest taugt dafür nicht, weil GitHub dort Prereleases
+ * überspringt. Gewählt wird das erste Release (kein Entwurf), das ein
+ * ignis-v*.zip hat; das Install-Package (*-install.zip) zählt nicht.
+ * intraRP-*.zip gilt nur, wenn kein Release ein ignis-v*.zip hat.
+ * Ist die API nicht erreichbar (z. B. Abruflimit), wird nichts geraten:
+ * Der Fehlertext verweist auf das Install-Package.
+ * Return: ['ok' => true, 'tag' => string, 'asset' => array] oder ['ok' => false, 'error' => string]
  */
 function fetchLatestRelease(string $repoOwner, string $repoName): array
 {
-    $apiUrl = "https://api.github.com/repos/{$repoOwner}/{$repoName}/releases/latest";
+    $apiUrl = "https://api.github.com/repos/{$repoOwner}/{$repoName}/releases?per_page=20";
     $apiResult = httpGet($apiUrl, null, 30, ['Accept: application/vnd.github+json']);
+    $releases = $apiResult['ok'] ? json_decode((string) $apiResult['body'], true) : null;
 
-    if ($apiResult['ok']) {
-        $release = json_decode($apiResult['body'], true);
-        if ($release && !empty($release['tag_name'])) {
-            return ['ok' => true, 'release' => $release, 'source' => 'api'];
+    if (!is_array($releases)) {
+        $reason = $apiResult['ok'] ? 'unerwartete Antwort' : ($apiResult['error'] ?? 'unbekannter Fehler');
+        setupLog('GitHub-Releases nicht abrufbar: ' . $reason);
+        return [
+            'ok'    => false,
+            'error' => 'Die Versionsliste von GitHub ist gerade nicht abrufbar (' . $reason . '). Häufigste Ursache ist das stündliche Abruflimit der GitHub-API. '
+                . "Lade stattdessen das Install-Package ignis-v<version>-install.zip von https://github.com/{$repoOwner}/{$repoName}/releases herunter, "
+                . 'lade setup.php und das enthaltene App-Archiv zusammen hoch und starte das Setup erneut.',
+        ];
+    }
+
+    $legacy = null;
+    foreach ($releases as $release) {
+        if (!is_array($release) || !empty($release['draft']) || empty($release['tag_name'])) {
+            continue;
+        }
+        foreach (($release['assets'] ?? []) as $asset) {
+            $name = (string) ($asset['name'] ?? '');
+            if (!str_ends_with($name, '.zip') || str_ends_with($name, '-install.zip')) {
+                continue;
+            }
+            if (str_starts_with($name, 'ignis-v')) {
+                return ['ok' => true, 'tag' => (string) $release['tag_name'], 'asset' => $asset];
+            }
+            if ($legacy === null && str_starts_with($name, 'intraRP-')) {
+                $legacy = ['ok' => true, 'tag' => (string) $release['tag_name'], 'asset' => $asset];
+            }
         }
     }
 
-    // Fallback: Non-API redirect. `/releases/latest` HTTP-301t auf
-    // `/releases/tag/<tag>` weiter. Wir folgen nicht, parsen den Header.
-    if (function_exists('curl_init')) {
-        $ch = curl_init("https://github.com/{$repoOwner}/{$repoName}/releases/latest");
-        curl_setopt_array($ch, [
-            CURLOPT_NOBODY         => true,
-            CURLOPT_FOLLOWLOCATION => false,
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_HTTPHEADER     => ['User-Agent: ignis-Setup'],
-            CURLOPT_TIMEOUT        => 10,
-        ]);
-        curl_exec($ch);
-        $redirect = curl_getinfo($ch, CURLINFO_REDIRECT_URL);
-        unset($ch);
-
-        if ($redirect && preg_match('~/releases/tag/([^/?#]+)~', $redirect, $m)) {
-            $tag = $m[1];
-            // Asset-Name raten anhand der Konvention "ignis-<tag>.zip"
-            // (Legacy-Fallback "intraRP-<tag>.zip" wird vom GitHub-Release parallel mitgeliefert.)
-            $zipName = 'ignis-' . ltrim($tag, 'v') . '.zip';
-            $zipUrl  = "https://github.com/{$repoOwner}/{$repoName}/releases/download/{$tag}/{$zipName}";
-            return [
-                'ok'     => true,
-                'source' => 'fallback',
-                'release' => [
-                    'tag_name' => $tag,
-                    'assets'   => [[
-                        'name' => $zipName,
-                        'browser_download_url' => $zipUrl,
-                    ]],
-                ],
-            ];
-        }
-    }
-
-    return ['ok' => false, 'error' => $apiResult['error'] ?? 'Unbekannter GitHub-Fehler'];
+    return $legacy ?? [
+        'ok'    => false,
+        'error' => 'Keine Version mit App-Archiv (ignis-v*.zip) auf GitHub gefunden. Bitte das Install-Package verwenden.',
+    ];
 }
 
 /**
@@ -763,7 +754,7 @@ function runPhinxMigrations(string $baseDir): array
     $phinxCfg = $baseDir . '/phinx.php';
 
     if (!file_exists($autoload)) {
-        return ['ok' => false, 'output' => 'vendor/autoload.php fehlt — kein Composer-Install vorhanden.'];
+        return ['ok' => false, 'output' => 'vendor/autoload.php fehlt, das App-Archiv ist unvollständig.'];
     }
     if (!file_exists($phinxCfg)) {
         return ['ok' => false, 'output' => 'phinx.php fehlt im Projekt-Root.'];
@@ -776,7 +767,7 @@ function runPhinxMigrations(string $baseDir): array
             return ['ok' => false, 'output' => 'Phinx ist in vendor/ nicht verfügbar.'];
         }
 
-        // phinx.php liest DB-Credentials aus $_ENV — wir sourcen die .env
+        // phinx.php liest DB-Credentials aus $_ENV, wir sourcen die .env
         // die gerade geschrieben wurde, damit Phinx die richtigen
         // Credentials sieht.
         if (class_exists(\Dotenv\Dotenv::class) && file_exists($baseDir . '/.env')) {
@@ -794,8 +785,15 @@ function runPhinxMigrations(string $baseDir): array
         ]);
         $output = new \Symfony\Component\Console\Output\BufferedOutput();
 
-        $exitCode = $app->run($input, $output);
-        $outputText = $output->fetch();
+        // Manche Migrationen schreiben per echo direkt in die Ausgabe. Das
+        // würde die JSON-Antwort des Setups zerstören, also abfangen.
+        ob_start();
+        try {
+            $exitCode = $app->run($input, $output);
+        } finally {
+            $stray = (string) ob_get_clean();
+        }
+        $outputText = $output->fetch() . $stray;
 
         return [
             'ok'     => $exitCode === 0,
@@ -807,9 +805,11 @@ function runPhinxMigrations(string $baseDir): array
 }
 
 /**
- * Lädt composer.phar herunter und führt `install --no-dev -o` im
- * Zielverzeichnis aus. Gibt bei fehlendem exec() einen klaren Fehler
- * zurück, damit der Client dem User Anleitung zeigen kann.
+ * Nur für den Git-Checkout im Entwicklermodus (?dev): lädt composer.phar
+ * herunter und führt `install --no-dev -o` im Zielverzeichnis aus. Das
+ * App-Archiv bringt vendor/ mit, dort läuft Composer nie. Gibt bei
+ * fehlendem exec() einen klaren Fehler zurück, damit der Client dem User
+ * eine Anleitung zeigen kann.
  */
 function installComposer(string $baseDir, bool $execAvailable): array
 {
@@ -855,7 +855,7 @@ function installComposer(string $baseDir, bool $execAvailable): array
 /**
  * Verifiziert ZIP-Integrität per SHA256 gegen den Digest aus der Release-
  * Response (kommt als "sha256:xxxxx"). Fällt stumm durch, wenn kein
- * Digest bekannt ist — GitHub liefert den nicht bei allen Releases.
+ * Digest bekannt ist, GitHub liefert den nicht bei allen Releases.
  */
 function verifyZipDigest(string $zipPath, ?string $expectedDigest): array
 {
@@ -869,7 +869,7 @@ function verifyZipDigest(string $zipPath, ?string $expectedDigest): array
     if (!hash_equals(strtolower($m[1]), strtolower((string) $actual))) {
         return [
             'ok'    => false,
-            'error' => 'SHA256-Prüfsumme stimmt nicht — Download könnte manipuliert oder korrupt sein.',
+            'error' => 'SHA256-Prüfsumme stimmt nicht. Der Download könnte manipuliert oder beschädigt sein.',
         ];
     }
     return ['ok' => true];
@@ -898,7 +898,7 @@ function checkStorageWritables(string $baseDir): array
             @chmod($abs, 0775);
             clearstatcache(true, $abs);
             if (!is_writable($abs)) {
-                $warnings[] = $rel . ' ist nicht beschreibbar — bitte chmod 0775 setzen.';
+                $warnings[] = $rel . ' ist nicht beschreibbar, bitte chmod 0775 setzen.';
             }
         }
     }
@@ -906,17 +906,18 @@ function checkStorageWritables(string $baseDir): array
 }
 
 /**
- * Sichere Git-Clone/-Pull-Wrapper mit escapeshellarg + Whitelist-Check,
- * und Safeguard gegen versehentliches reset auf fremde Repos.
+ * Git-Checkout für den Entwicklermodus (?dev), mit escapeshellarg,
+ * Whitelist-Check und Schutz gegen ein reset auf fremde Repos. Ohne die
+ * privaten WebPackages baut ein Checkout nicht vollständig, für echte
+ * Installationen sind deshalb nur Archiv und Release vorgesehen.
  */
 function runGitInstall(string $baseDir, string $branchMode, string $customBranch, bool $execAvailable): array
 {
     if (!$execAvailable) {
-        return ['ok' => false, 'error' => 'exec() ist deaktiviert — Branch-Install nicht möglich.'];
+        return ['ok' => false, 'error' => 'exec() ist deaktiviert, Branch-Install nicht möglich.'];
     }
 
-    $repoUrl  = 'https://github.com/EmergencyForge/intraRP.git';
-    $expected = 'EmergencyForge/intraRP';
+    $repoUrl  = 'https://github.com/EmergencyForge/ignis.git';
 
     $branch = $branchMode === 'custom' ? $customBranch : 'main';
     if (!isValidBranchName($branch)) {
@@ -930,22 +931,23 @@ function runGitInstall(string $baseDir, string $branchMode, string $customBranch
     $log  = [];
 
     if (!is_dir($baseDir . '/.git')) {
-        // Frisches Repo — init + remote + fetch + checkout
+        // Frisches Repo, init + remote + fetch + checkout
         $cmds[] = 'git init 2>&1';
         $cmds[] = 'git remote add origin ' . escapeshellarg($repoUrl) . ' 2>&1';
         $cmds[] = 'git fetch origin ' . escapeshellarg($branch) . ' 2>&1';
         $cmds[] = 'git checkout -b ' . escapeshellarg($branch) . ' ' . escapeshellarg('origin/' . $branch) . ' 2>&1';
         $cmds[] = 'git reset --hard ' . escapeshellarg('origin/' . $branch) . ' 2>&1';
     } else {
-        // Existierendes .git — prüfen ob Remote wirklich EmergencyForge/intraRP ist
+        // Existierendes .git: prüfen, ob der Remote wirklich EmergencyForge/ignis
+        // ist (intraRP ist der alte Name und leitet dorthin weiter).
         $remoteOutput = [];
         @exec('git remote get-url origin 2>&1', $remoteOutput);
         $remoteUrl = trim((string) ($remoteOutput[0] ?? ''));
-        if (!str_contains($remoteUrl, $expected)) {
+        if (!preg_match('~EmergencyForge/(ignis|intraRP)(\.git)?/?$~i', $remoteUrl)) {
             @chdir($cwd);
             return [
                 'ok'    => false,
-                'error' => 'Bestehendes .git-Verzeichnis zeigt auf ' . htmlspecialchars($remoteUrl) . ' statt ' . $expected . ' — Setup abgebrochen, um fremde Repos nicht zu überschreiben.',
+                'error' => 'Bestehendes .git-Verzeichnis zeigt auf ' . htmlspecialchars($remoteUrl) . ' statt EmergencyForge/ignis. Setup abgebrochen, um fremde Repos nicht zu überschreiben.',
             ];
         }
         $cmds[] = 'git fetch origin ' . escapeshellarg($branch) . ' 2>&1';
@@ -968,6 +970,42 @@ function runGitInstall(string $baseDir, string $branchMode, string $customBranch
     return ['ok' => true, 'log' => implode("\n\n", $log)];
 }
 
+/**
+ * Trägt Domain, Basis-Pfad und Servername in intra_config ein. Der Front
+ * Controller routet mit BASE_PATH aus der Datenbank, der Wert muss also vor
+ * dem ersten Aufruf stimmen. Gibt die Schlüssel zurück, die nicht
+ * geschrieben werden konnten (leer = alles gespeichert).
+ */
+function writeIntraConfig(array $db, array $values): array
+{
+    try {
+        $pdo = new PDO(
+            'mysql:host=' . $db['host'] . ';port=' . $db['port'] . ';dbname=' . $db['name'] . ';charset=utf8mb4',
+            $db['user'],
+            $db['pass'],
+            [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_TIMEOUT => 5]
+        );
+        if ($pdo->query("SHOW TABLES LIKE 'intra_config'")->fetchColumn() === false) {
+            return array_keys($values);
+        }
+        $exists = $pdo->prepare('SELECT COUNT(*) FROM intra_config WHERE config_key = ?');
+        $update = $pdo->prepare('UPDATE intra_config SET config_value = ? WHERE config_key = ?');
+        $missing = [];
+        foreach ($values as $key => $value) {
+            $exists->execute([$key]);
+            if ((int) $exists->fetchColumn() === 0) {
+                $missing[] = $key;
+                continue;
+            }
+            $update->execute([$value, $key]);
+        }
+        return $missing;
+    } catch (PDOException $e) {
+        setupLog('intra_config: ' . $e->getMessage());
+        return array_keys($values);
+    }
+}
+
 // ── Haupt-Setup-Flow (POST ohne `action`) ────────────────────────────
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['action'])) {
 
@@ -987,16 +1025,55 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
     $gitBranch    = $_POST['git_branch'] ?? ($bundledArchive !== null ? 'local' : 'release');
     $customBranch = trim($_POST['custom_branch'] ?? '');
 
-    // Whitelist
-    if (!in_array($gitBranch, ['local', 'release', 'main', 'custom'], true)) {
-        $errors[] = 'Ungültiger Branch-Modus.';
+    // Whitelist. Ein Git-Checkout (main/custom) baut ohne die privaten
+    // WebPackages nicht, deshalb gibt es ihn nur im Entwicklermodus.
+    $allowedModes = $devMode ? ['local', 'release', 'main', 'custom'] : ['local', 'release'];
+    if (!in_array($gitBranch, $allowedModes, true)) {
+        $errors[] = 'Ungültige Installationsquelle.';
         $gitBranch = $bundledArchive !== null ? 'local' : 'release';
     }
+    $isGitMode = in_array($gitBranch, ['main', 'custom'], true);
     if ($gitBranch === 'local' && $bundledArchive === null) {
         $errors[] = 'Kein mitgeliefertes Archiv (ignis-*.zip) neben setup.php gefunden.';
     }
     if ($gitBranch === 'custom' && !isValidBranchName($customBranch)) {
         $errors[] = 'Custom Branch-Name enthält ungültige Zeichen.';
+    }
+
+    // ─── Eingaben prüfen, bevor irgendetwas entpackt wird ───────────
+    $db = [
+        'host' => sanitizeEnvValue($_POST['db_host'] ?? 'localhost'),
+        'port' => (string) ((int) ($_POST['db_port'] ?? 3306) ?: 3306),
+        'user' => sanitizeEnvValue($_POST['db_user'] ?? 'root'),
+        'pass' => sanitizeEnvValue($_POST['db_pass'] ?? ''),
+        'name' => sanitizeEnvValue($_POST['db_name'] ?? ''),
+    ];
+    $discordClientId     = sanitizeEnvValue($_POST['discord_client_id'] ?? '');
+    $discordClientSecret = sanitizeEnvValue($_POST['discord_client_secret'] ?? '');
+
+    // SYSTEM_URL ist die Domain ohne Schema, BASE_PATH beginnt und endet mit /.
+    $systemUrl  = rtrim(preg_replace('~^https?://~i', '', sanitizeEnvValue($_POST['domain'] ?? '')), '/');
+    $basePath   = '/' . trim(sanitizeEnvValue($_POST['base_path'] ?? '/'), '/') . '/';
+    $basePath   = $basePath === '//' ? '/' : $basePath;
+    $serverName = sanitizeEnvValue($_POST['server_name'] ?? '');
+
+    if ($db['name'] === '') {
+        $errors[] = 'Datenbank-Name ist erforderlich!';
+    }
+    if (!preg_match('~^\d{17,20}$~', $discordClientId)) {
+        $errors[] = 'Discord Client ID muss eine 17 bis 20-stellige Zahl sein.';
+    }
+    if ($discordClientSecret === '') {
+        $errors[] = 'Discord Client Secret ist erforderlich!';
+    }
+    if (!isValidDomain($systemUrl)) {
+        $errors[] = 'Domain-Format ungültig.';
+    }
+    if (!isValidBasePath($basePath)) {
+        $errors[] = 'Basis-Pfad darf nur Buchstaben, Zahlen, ., _, - und / enthalten.';
+    }
+    if ($serverName === '' || mb_strlen($serverName) > 100) {
+        $errors[] = 'Servername ist erforderlich (höchstens 100 Zeichen).';
     }
 
     @set_time_limit(600);
@@ -1008,101 +1085,77 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
     $migrateOutput  = '';
     $needsManualComposer = false;
 
-    writeProgress('connect', $gitBranch === 'local' ? 'Mitgeliefertes Paket wird vorbereitet...' : 'Verbindung zu GitHub...', 0);
+    writeProgress('connect', match (true) {
+        $gitBranch === 'local' => 'Paket wird vorbereitet...',
+        $isGitMode             => 'Repository wird geklont...',
+        default                => 'Verbindung zu GitHub...',
+    }, 0);
 
     // ─── Schritt A: Quellcode installieren ──────────────────────────
     if (empty($errors)) {
         if ($gitBranch === 'local') {
             // Install-Package: das neben setup.php liegende Archiv wird
-            // entpackt statt etwas herunterzuladen. Nach erfolgreichem
-            // Entpacken wird das Archiv gelöscht.
-            $zipPath = $bundledArchive;
-            writeProgress('zip', 'Paket wird entpackt...', 25);
+            // entpackt statt etwas herunterzuladen. Gelöscht wird es erst
+            // nach erfolgreichem Abschluss, damit ein zweiter Versuch es
+            // noch findet.
+            writeProgress('install', 'Paket wird entpackt...', 25);
             $zip = new ZipArchive();
-            $rc = $zip->open($zipPath);
+            $rc = $zip->open($bundledArchive);
             if ($rc === true) {
                 $zip->extractTo($baseDir);
                 $zip->close();
-                @unlink($zipPath);
-                if (file_exists($zipPath)) {
-                    $warnings[] = 'Das Installations-Archiv ' . htmlspecialchars(basename($zipPath)) . ' konnte nicht gelöscht werden — bitte manuell entfernen.';
-                }
-                $success[] = 'Mitgeliefertes Paket ' . htmlspecialchars(basename($zipPath)) . ' erfolgreich installiert.';
+                $success[] = 'Mitgeliefertes Paket ' . htmlspecialchars(basename($bundledArchive)) . ' entpackt.';
             } else {
                 $errors[] = 'ZIP-Entpacken fehlgeschlagen (Code: ' . $rc . ').';
             }
         } elseif ($gitBranch === 'release') {
-            $rel = fetchLatestRelease('EmergencyForge', 'intraRP');
+            $rel = fetchLatestRelease('EmergencyForge', 'ignis');
             if (!$rel['ok']) {
-                $errors[] = 'Konnte Release-Informationen nicht abrufen: ' . ($rel['error'] ?? '');
-                setupLog('fetchLatestRelease Fehler: ' . ($rel['error'] ?? ''));
+                $errors[] = $rel['error'];
             } else {
-                $release = $rel['release'];
-                $tagName = $release['tag_name'];
-                // Asset-Preferenz: ignis-*.zip bevorzugen, Legacy intraRP-*.zip als Fallback.
-                $zipAsset = null;
-                foreach (($release['assets'] ?? []) as $asset) {
-                    $name = (string) ($asset['name'] ?? '');
-                    if (!str_ends_with($name, '.zip')) {
-                        continue;
-                    }
-                    // Das Install-Package (setup.php + Archiv + readme) ist
-                    // kein App-Archiv — überspringen, sonst ZIP im ZIP.
-                    if (str_ends_with($name, '-install.zip')) {
-                        continue;
-                    }
-                    if (str_starts_with($name, 'ignis-')) {
-                        $zipAsset = $asset;
-                        break;
-                    }
-                    if ($zipAsset === null && str_starts_with($name, 'intraRP-')) {
-                        $zipAsset = $asset;
-                    }
-                }
+                $tagName  = $rel['tag'];
+                $zipAsset = $rel['asset'];
+                $zipUrl  = $zipAsset['browser_download_url'];
+                $zipPath = sys_get_temp_dir() . DIRECTORY_SEPARATOR . basename($zipAsset['name']);
 
-                if ($zipAsset === null) {
-                    $errors[] = 'Kein Release-ZIP (ignis-*.zip oder intraRP-*.zip) in Version ' . htmlspecialchars($tagName) . ' gefunden.';
+                writeProgress('download', 'Release wird heruntergeladen...', 5);
+                $dl = httpGet($zipUrl, $zipPath, 600);
+                if (!$dl['ok']) {
+                    $errors[] = 'Download fehlgeschlagen: ' . ($dl['error'] ?? '');
+                    setupLog('ZIP Download Fehler: ' . ($dl['error'] ?? ''));
+                } elseif (!file_exists($zipPath) || filesize($zipPath) < 1000) {
+                    $errors[] = 'Download unvollständig oder leer.';
+                    @unlink($zipPath);
                 } else {
-                    $zipUrl  = $zipAsset['browser_download_url'];
-                    $zipPath = sys_get_temp_dir() . DIRECTORY_SEPARATOR . $zipAsset['name'];
-
-                    $dl = httpGet($zipUrl, $zipPath, 600);
-                    if (!$dl['ok']) {
-                        $errors[] = 'Download fehlgeschlagen: ' . ($dl['error'] ?? '');
-                        setupLog('ZIP Download Fehler: ' . ($dl['error'] ?? ''));
-                    } elseif (!file_exists($zipPath) || filesize($zipPath) < 1000) {
-                        $errors[] = 'Download unvollständig oder leer.';
+                    // SHA256 verifizieren falls Digest mitgeliefert
+                    $digest = $zipAsset['digest'] ?? null;
+                    $verify = verifyZipDigest($zipPath, $digest);
+                    if (!$verify['ok']) {
+                        $errors[] = $verify['error'];
                         @unlink($zipPath);
                     } else {
-                        // SHA256 verifizieren falls Digest mitgeliefert
-                        $digest = $zipAsset['digest'] ?? null;
-                        $verify = verifyZipDigest($zipPath, $digest);
-                        if (!$verify['ok']) {
-                            $errors[] = $verify['error'];
+                        if (!empty($verify['skipped'])) {
+                            $warnings[] = 'SHA256-Digest nicht im Release verfügbar, Integritätsprüfung übersprungen.';
+                        }
+                        writeProgress('install', 'Release wird entpackt...', 40);
+                        $zip = new ZipArchive();
+                        $rc = $zip->open($zipPath);
+                        if ($rc === true) {
+                            $zip->extractTo($baseDir);
+                            $zip->close();
                             @unlink($zipPath);
+                            $success[] = 'Release ' . htmlspecialchars($tagName) . ' entpackt.';
                         } else {
-                            if (!empty($verify['skipped'])) {
-                                $warnings[] = 'SHA256-Digest nicht im Release verfügbar — Integritätsprüfung übersprungen.';
-                            }
-                            $zip = new ZipArchive();
-                            $rc = $zip->open($zipPath);
-                            if ($rc === true) {
-                                $zip->extractTo($baseDir);
-                                $zip->close();
-                                @unlink($zipPath);
-                                $success[] = 'Release ' . htmlspecialchars($tagName) . ' erfolgreich installiert.';
-                            } else {
-                                $errors[] = 'ZIP-Entpacken fehlgeschlagen (Code: ' . $rc . ').';
-                                @unlink($zipPath);
-                            }
+                            $errors[] = 'ZIP-Entpacken fehlgeschlagen (Code: ' . $rc . ').';
+                            @unlink($zipPath);
                         }
                     }
                 }
             }
         } else {
-            // Main / Custom Branch
+            // Entwicklermodus: Main / Custom Branch per Git
             if (!$gitAvailable) {
-                $errors[] = 'Git ist nicht verfügbar — Branch-Install nicht möglich.';
+                $errors[] = 'Git ist nicht verfügbar, Branch-Install nicht möglich.';
             } else {
                 $gitRes = runGitInstall($baseDir, $gitBranch, $customBranch, $execAvailable);
                 if (!$gitRes['ok']) {
@@ -1115,20 +1168,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
         }
     }
 
-    writeProgress('composer', 'Abhängigkeiten installieren...', 50);
-
-    // ─── Schritt B: Composer install (nur Branch-Mode) ──────────────
-    // Release-ZIP und mitgeliefertes Paket enthalten vendor/ bereits —
-    // Composer läuft nur beim Git-Checkout (main/custom).
-    if (empty($errors) && !in_array($gitBranch, ['release', 'local'], true)) {
+    // ─── Schritt B: Composer, nur für den Git-Checkout ──────────────
+    // Archiv und Release bringen vendor/ mit.
+    if (empty($errors) && $isGitMode) {
+        writeProgress('composer', 'Abhängigkeiten werden installiert...', 50);
         $composer = installComposer($baseDir, $execAvailable);
         $composerOutput = $composer['output'];
         if (!$composer['ok']) {
             if (!empty($composer['manual'])) {
                 $needsManualComposer = true;
-                $warnings[] = 'Composer konnte nicht automatisch ausgeführt werden — bitte manuell nachziehen.';
+                $warnings[] = 'Composer konnte nicht automatisch ausgeführt werden, bitte manuell nachziehen.';
             } else {
-                $errors[] = 'Composer install fehlgeschlagen. Details im Log.';
+                $errors[] = 'Composer install fehlgeschlagen. Details: setup.php?debug aufrufen.';
                 setupLog('Composer Output: ' . $composerOutput);
             }
         } else {
@@ -1136,58 +1187,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
         }
     }
 
-    writeProgress('config', 'Konfiguration wird erstellt...', 65);
+    writeProgress('config', 'Konfiguration wird geschrieben...', 65);
 
-    // ─── Schritt C: Config validieren + .env schreiben ──────────────
-    $envConfig = [
-        'APP_ENV'               => 'production',
-        'DB_HOST'               => sanitizeEnvValue($_POST['db_host'] ?? 'localhost'),
-        'DB_PORT'               => sanitizeEnvValue($_POST['db_port'] ?? '3306'),
-        'DB_USER'               => sanitizeEnvValue($_POST['db_user'] ?? 'root'),
-        'DB_PASS'               => sanitizeEnvValue($_POST['db_pass'] ?? ''),
-        'DB_NAME'               => sanitizeEnvValue($_POST['db_name'] ?? 'intrarp'),
-        'DISCORD_CLIENT_ID'     => sanitizeEnvValue($_POST['discord_client_id'] ?? ''),
-        'DISCORD_CLIENT_SECRET' => sanitizeEnvValue($_POST['discord_client_secret'] ?? ''),
-        'BASE_PATH'             => sanitizeEnvValue($_POST['base_path'] ?? '/'),
-        'DOMAIN'                => sanitizeEnvValue($_POST['domain'] ?? 'localhost'),
-        'APP_KEY'               => 'base64:' . base64_encode(random_bytes(32)),
-    ];
-
-    if (empty($envConfig['DB_NAME'])) {
-        $errors[] = 'Datenbank-Name ist erforderlich!';
-    }
-    if (!preg_match('~^\d{17,20}$~', $envConfig['DISCORD_CLIENT_ID'])) {
-        $errors[] = 'Discord Client ID muss eine 17–20-stellige Zahl sein.';
-    }
-    if ($envConfig['DISCORD_CLIENT_SECRET'] === '') {
-        $errors[] = 'Discord Client Secret ist erforderlich!';
-    }
-    if (!isValidDomain($envConfig['DOMAIN'])) {
-        $errors[] = 'Domain-Format ungültig.';
-    }
-    if (!isValidBasePath($envConfig['BASE_PATH'])) {
-        $errors[] = 'Base Path muss mit "/" beginnen und darf nur Buchstaben, Zahlen, ., _, -, / enthalten.';
-    }
-
+    // ─── Schritt C: .env schreiben ──────────────────────────────────
+    // Nur Schlüssel, die ignis liest. Domain, Basis-Pfad und Servername
+    // gehören in intra_config (Schritt F).
     if (empty($errors)) {
-        $envContent = "APP_ENV=" . formatEnvValue($envConfig['APP_ENV']) . "\n";
-        $envContent .= "APP_KEY=" . formatEnvValue($envConfig['APP_KEY']) . "\n\n";
-        $envContent .= "DB_HOST=" . formatEnvValue($envConfig['DB_HOST']) . "\n";
-        $envContent .= "DB_PORT=" . formatEnvValue($envConfig['DB_PORT']) . "\n";
-        $envContent .= "DB_USER=" . formatEnvValue($envConfig['DB_USER']) . "\n";
-        $envContent .= "DB_PASS=" . formatEnvValue($envConfig['DB_PASS']) . "\n";
-        $envContent .= "DB_NAME=" . formatEnvValue($envConfig['DB_NAME']) . "\n\n";
-        $envContent .= "DISCORD_CLIENT_ID=" . formatEnvValue($envConfig['DISCORD_CLIENT_ID']) . "\n";
-        $envContent .= "DISCORD_CLIENT_SECRET=" . formatEnvValue($envConfig['DISCORD_CLIENT_SECRET']) . "\n\n";
-        $envContent .= "# System Configuration\n";
-        $envContent .= "BASE_PATH=" . formatEnvValue($envConfig['BASE_PATH']) . "\n";
-        $envContent .= "DOMAIN=" . formatEnvValue($envConfig['DOMAIN']) . "\n";
+        $envContent = "APP_ENV=" . formatEnvValue('production') . "\n\n";
+        $envContent .= "DB_HOST=" . formatEnvValue($db['host']) . "\n";
+        $envContent .= "DB_PORT=" . formatEnvValue($db['port']) . "\n";
+        $envContent .= "DB_NAME=" . formatEnvValue($db['name']) . "\n";
+        $envContent .= "DB_USER=" . formatEnvValue($db['user']) . "\n";
+        $envContent .= "DB_PASS=" . formatEnvValue($db['pass']) . "\n\n";
+        $envContent .= "DISCORD_CLIENT_ID=" . formatEnvValue($discordClientId) . "\n";
+        $envContent .= "DISCORD_CLIENT_SECRET=" . formatEnvValue($discordClientSecret) . "\n";
 
         if (!@file_put_contents($baseDir . '/.env', $envContent)) {
-            $errors[] = '.env Datei konnte nicht geschrieben werden — Schreibrechte prüfen.';
+            $errors[] = '.env Datei konnte nicht geschrieben werden. Schreibrechte prüfen.';
             setupLog('file_put_contents(.env) fehlgeschlagen');
         } else {
-            // .env enthaelt DB- und Discord-Credentials im Klartext —
+            // .env enthaelt DB- und Discord-Credentials im Klartext.
             // 0600 verhindert, dass andere Webspace-Mieter (Shared
             // Hosting) oder ein falsch konfigurierter Webserver die
             // Datei lesen koennen. @ unterdrueckt Warnungen auf
@@ -1196,8 +1215,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
             $success[] = '.env Datei erstellt.';
         }
     }
-
-    writeProgress('storage', 'Verzeichnisse prüfen...', 75);
 
     // ─── Schritt D: storage/-Writables prüfen ───────────────────────
     if (empty($errors)) {
@@ -1209,28 +1226,50 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
         }
     }
 
-    writeProgress('migrate', 'Datenbank-Migrations...', 85);
+    writeProgress('migrate', 'Datenbank-Migrationen laufen...', 80);
 
     // ─── Schritt E: Phinx-Migrations ausführen ──────────────────────
     if (empty($errors) && !$needsManualComposer) {
         $mig = runPhinxMigrations($baseDir);
         $migrateOutput = $mig['output'];
         if (!$mig['ok']) {
-            // Migrations-Fehler ist nicht immer ein Hard-Fail — AutoMigrator
-            // fängt beim ersten Web-Request nach, aber wir warnen deutlich.
-            $warnings[] = 'Migrations konnten nicht automatisch laufen. ıgnıs versucht es beim ersten Request erneut. Details im Log.';
+            // Kein Hard-Fail: der AutoMigrator holt die Migrationen beim
+            // ersten Aufruf nach. Trotzdem deutlich warnen.
+            $warnings[] = 'Die Migrationen konnten nicht automatisch laufen. ıgnıs versucht es beim ersten Aufruf erneut. Den Fehler zeigt vendor/bin/phinx migrate -e production im Installationsordner.';
             setupLog('Phinx Output: ' . $migrateOutput);
         } else {
-            $success[] = 'Datenbank-Migrations erfolgreich ausgeführt.';
+            $success[] = 'Datenbank-Migrationen ausgeführt.';
+        }
+    }
+
+    // ─── Schritt F: Domain, Basis-Pfad, Servername in intra_config ──
+    if (empty($errors)) {
+        writeProgress('migrate', 'Grundeinstellungen werden gespeichert...', 90);
+        $missingKeys = writeIntraConfig($db, [
+            'SYSTEM_URL'  => $systemUrl,
+            'BASE_PATH'   => $basePath,
+            'SERVER_NAME' => $serverName,
+        ]);
+        if ($missingKeys === []) {
+            $success[] = 'System-URL, Basis-Pfad und Servername gespeichert.';
+        } else {
+            $hint = 'Folgende Einstellungen konnten nicht in die Datenbank geschrieben werden, weil die Tabelle intra_config noch fehlt: '
+                . implode(', ', $missingKeys) . '. Nach dem ersten Start unter Einstellungen › System-Konfiguration › Adresse und Anmeldung eintragen: '
+                . 'System-URL „' . $systemUrl . '“, Basis-Pfad „' . $basePath . '“, Servername „' . $serverName . '“.';
+            if ($basePath !== '/') {
+                $hint .= ' Weil ıgnıs in einem Unterordner liegt, findet es seine Seiten erst mit dem richtigen Basis-Pfad. Den Wert deshalb vorher per phpMyAdmin setzen: '
+                    . "UPDATE intra_config SET config_value = '" . $basePath . "' WHERE config_key = 'BASE_PATH';";
+            }
+            $warnings[] = $hint;
         }
     }
 
     writeProgress('cleanup', 'Aufräumen...', 95);
 
-    // ─── Schritt F: Lockfile + Self-destruct ────────────────────────
+    // ─── Schritt G: Lockfile + Self-destruct ────────────────────────
     // Reihenfolge ist wichtig: Lockfile ZUERST schreiben, dann Self-
     // Delete versuchen. Falls unlink() fehlschlaegt (z.B. wegen
-    // Permissions auf Shared Hosting), ist das Lockfile schon da —
+    // Permissions auf Shared Hosting), ist das Lockfile schon da und
     // ein erneuter setup.php-Aufruf wird oben am Re-Run-Schutz
     // abgewiesen, statt die DB zu resetten.
     $setupFile    = __FILE__;
@@ -1241,9 +1280,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
         // Im Web ist der Token nicht sichtbar.
         $lockToken = bin2hex(random_bytes(16));
         if (@file_put_contents($lockFile, $lockToken) === false) {
-            // Lockfile konnte nicht geschrieben werden — Hard-Fail,
+            // Lockfile konnte nicht geschrieben werden: Hard-Fail,
             // sonst koennte ein Re-Run die DB ueberschreiben.
-            $errors[] = 'Lockfile (.setup-locked) konnte nicht geschrieben werden — Setup wurde NICHT abgeschlossen, weil ohne Lockfile ein Re-Run moeglich waere. Bitte Schreibrechte im Setup-Verzeichnis pruefen und Setup erneut ausfuehren.';
+            $errors[] = 'Lockfile (.setup-locked) konnte nicht geschrieben werden. Setup wurde NICHT abgeschlossen, weil ohne Lockfile ein Re-Run moeglich waere. Bitte Schreibrechte im Setup-Verzeichnis pruefen und Setup erneut ausfuehren.';
             setupLog('Lockfile-Write fehlgeschlagen: ' . $lockFile);
         } else {
             @chmod($lockFile, 0600);
@@ -1251,7 +1290,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
     }
 
     if (empty($errors)) {
-        // Beilagen des Install-Packages mit aufräumen, falls vorhanden.
+        // Beilagen des Install-Packages mit aufräumen: App-Archiv und readme.txt.
+        if ($gitBranch === 'local') {
+            @unlink($bundledArchive);
+            if (file_exists($bundledArchive)) {
+                $warnings[] = 'Das Installations-Archiv ' . basename($bundledArchive) . ' konnte nicht gelöscht werden, bitte manuell entfernen.';
+            }
+        }
         $bundledReadme = __DIR__ . DIRECTORY_SEPARATOR . 'readme.txt';
         if (file_exists($bundledReadme)) {
             @unlink($bundledReadme);
@@ -1261,7 +1306,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
         clearstatcache(true, $setupFile);
         $selfDeleteOk = !file_exists($setupFile);
         if (!$selfDeleteOk) {
-            $warnings[] = 'setup.php konnte nicht automatisch gelöscht werden — bitte manuell entfernen. Das Lockfile (.setup-locked) blockiert weitere Aufrufe, aber die Datei selbst sollte trotzdem weg.';
+            $warnings[] = 'setup.php konnte nicht automatisch gelöscht werden, bitte manuell entfernen. Das Lockfile (.setup-locked) blockiert weitere Aufrufe, aber die Datei selbst sollte trotzdem weg.';
             setupLog('Self-delete fehlgeschlagen: ' . $setupFile);
         }
         // Setup-Log aus der Session löschen (enthält ggf. Pfade)
@@ -1281,13 +1326,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
             'composerOutput'      => $composerOutput !== '' ? mb_substr($composerOutput, -2000) : '',
             'migrateOutput'       => $migrateOutput !== '' ? mb_substr($migrateOutput, -2000) : '',
             'selfDeleted'         => $selfDeleteOk,
+            'installDir'          => empty($errors) ? $baseDir : '',
         ]);
         cleanupProgress();
         exit;
     }
 
     if (empty($errors)) {
-        header('Location: index.php');
+        header('Location: ./');
         exit;
     }
 }
@@ -1433,7 +1479,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
             margin-left: auto;
         }
 
-        /* Content area — full width with horizontal padding */
+        /* Content area: full width with horizontal padding */
         .content {
             width: 100%;
             padding: var(--space-lg) var(--space-xl);
@@ -2188,8 +2234,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
             border-radius: var(--radius-lg);
             box-shadow: var(--shadow-xl);
             padding: var(--space-xl) var(--space-2xl);
-            max-width: 440px;
+            max-width: 520px;
             width: 100%;
+            max-height: calc(100vh - 32px);
+            overflow-y: auto;
             animation: modalIn 0.4s cubic-bezier(0.22, 1, 0.36, 1) both;
             animation-delay: 0.1s;
         }
@@ -2347,6 +2395,37 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
         .setup-modal-warnings ul {
             margin: var(--space-xs) 0 0 var(--space-md);
             padding: 0;
+        }
+
+        .setup-modal-next {
+            margin-top: var(--space-md);
+            padding: var(--space-md);
+            background: var(--color-info-bg);
+            border: 1.5px solid var(--color-info);
+            border-radius: var(--radius-md);
+            color: var(--color-text);
+            font-size: 0.85em;
+            line-height: 1.5;
+            display: none;
+        }
+
+        .setup-modal-next.visible {
+            display: block;
+        }
+
+        .setup-modal-next ol {
+            margin: var(--space-sm) 0 var(--space-sm) var(--space-lg);
+        }
+
+        .setup-modal-next li + li {
+            margin-top: var(--space-sm);
+        }
+
+        .setup-modal-next code {
+            word-break: break-all;
+            background: rgba(128, 128, 128, 0.1);
+            padding: 1px 4px;
+            border-radius: var(--radius-sm);
         }
 
         .setup-modal-action {
@@ -2591,7 +2670,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
             }
         }
 
-        /* ═══ Delight — micro-interactions ═══ */
+        /* ═══ Delight: micro-interactions ═══ */
 
 
         /* Form group subtle hover */
@@ -2633,7 +2712,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
         }
 
 
-        /* ═══ Optimize — performance hints ═══ */
+        /* ═══ Optimize: performance hints ═══ */
 
         .wizard-fill {
             will-change: transform;
@@ -2648,7 +2727,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
         }
 
         /* ══════════════════════════════════════
-           WIZARD — Cinematic step flow
+           WIZARD: Cinematic step flow
            ══════════════════════════════════════ */
         :root {
             --spring-bounce: cubic-bezier(0.34, 1.56, 0.64, 1);
@@ -2819,7 +2898,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
             }
         }
 
-        /* Field stagger — children cascade in after step entrance */
+        /* Field stagger: children cascade in after step entrance */
         .wizard-step[data-entering]>* {
             animation: fieldReveal 0.45s var(--spring-smooth) both;
         }
@@ -2962,7 +3041,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
             }
         }
 
-        /* Step entrance — initial page load */
+        /* Step entrance: initial page load */
         .wizard-step.initial-reveal>* {
             animation: fieldReveal 0.5s var(--spring-smooth) both;
         }
@@ -3046,7 +3125,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
             }
         }
 
-        /* Reduced motion — respect user preference */
+        /* Reduced motion: respect user preference */
         @media (prefers-reduced-motion: reduce) {
 
             *,
@@ -3086,7 +3165,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                         <?php endforeach; ?>
                     </ul>
                     <div class="alert-error-log">
-                        <small>Fehler wurden in <code>setup_error.log</code> protokolliert</small>
+                        <small>Details stehen im Setup-Protokoll dieser Sitzung. Es wird angezeigt, wenn du <code>setup.php?debug</code> aufrufst.</small>
                     </div>
                 </div>
                 <?php if (!empty($success)): ?>
@@ -3098,6 +3177,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                         <a href="?force_delete=confirm" class="btn btn-secondary" onclick="return confirm('Sind Sie sicher, dass Sie setup.php löschen möchten? Stellen Sie sicher, dass alle wichtigen Konfigurationen vorgenommen wurden.')">Verstanden, setup.php löschen und fortfahren</a>
                     <?php endif; ?>
                 <?php endif; ?>
+            <?php endif; ?>
+
+            <?php if (isset($_GET['debug']) && !empty($_SESSION['setup_log'])): ?>
+                <div class="alert alert-warning">
+                    <strong>Setup-Protokoll dieser Sitzung</strong>
+                    <pre style="white-space: pre-wrap; word-break: break-all; margin-top: var(--space-xs); font-size: 0.85em;"><?php echo htmlspecialchars(implode("\n", $_SESSION['setup_log'])); ?></pre>
+                </div>
             <?php endif; ?>
 
             <?php if (!empty($success) && empty($errors)): ?>
@@ -3145,6 +3231,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                             </div>
                         </div>
 
+                        <?php if ($devMode): ?>
                         <div class="requirement-box <?php echo $gitAvailable ? 'success' : 'error'; ?>">
                             <span class="requirement-icon" aria-hidden="true"><?php echo $gitAvailable ? '✓' : '—'; ?></span>
                             <div class="requirement-detail">
@@ -3160,6 +3247,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                                 </div>
                             </div>
                         </div>
+                        <?php endif; ?>
 
                         <?php $dlMethodOk = $curlAvailable || $allowUrlFopen || $bundledArchive !== null; ?>
                         <div class="requirement-box <?php echo $dlMethodOk ? 'success' : 'error'; ?>">
@@ -3169,7 +3257,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                                 <div class="requirement-status">
                                     <?php if ($bundledArchive !== null && !$curlAvailable && !$allowUrlFopen): ?>
                                         <strong>Nicht erforderlich</strong>
-                                        <div class="requirement-sub">Mitgeliefertes Paket wird verwendet — kein Download nötig</div>
+                                        <div class="requirement-sub">Mitgeliefertes Paket wird verwendet, kein Download nötig</div>
                                     <?php elseif ($curlAvailable): ?>
                                         <strong>cURL verfügbar</strong>
                                         <div class="requirement-sub">Optimale Methode für große Downloads</div>
@@ -3241,7 +3329,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                     <!-- PHP-Limits -->
                     <?php if (!$phpLimitsOk): ?>
                         <div class="alert alert-warning">
-                            <strong>PHP-Konfiguration anpassen empfohlen</strong> — Das Release-ZIP ist ca. 100 MB groß.
+                            <strong>PHP-Konfiguration anpassen empfohlen.</strong> Das App-Archiv ist rund 100 MB groß.
                             <ul style="margin-top: var(--space-xs); margin-left: var(--space-lg);">
                                 <?php foreach ($phpLimitWarnings as $w): ?>
                                     <li><code><?php echo $w; ?></code></li>
@@ -3253,7 +3341,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
 
                     <div class="wizard-nav">
                         <?php if ($devMode && !$canProceed): ?>
-                            <button type="button" class="wizard-nav-btn wizard-nav-btn--back" data-wizard-next style="border-color: var(--color-warning); color: var(--color-warning);" onclick="if(!confirm('DEV: Anforderungen nicht erfüllt — trotzdem fortfahren?'))return false;">
+                            <button type="button" class="wizard-nav-btn wizard-nav-btn--back" data-wizard-next style="border-color: var(--color-warning); color: var(--color-warning);" onclick="if(!confirm('DEV: Anforderungen nicht erfüllt. Trotzdem fortfahren?'))return false;">
                                 DEV: Überspringen
                             </button>
                         <?php endif; ?>
@@ -3265,7 +3353,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
 
                 <!-- Step 1: Installationsquelle -->
                 <section class="wizard-step" data-step="1" aria-label="Installationsquelle">
-                    <h2 class="section-title"><?php echo $bundledArchive !== null ? 'Installationsquelle' : 'Git Repository'; ?></h2>
+                    <h2 class="section-title">Installationsquelle</h2>
 
                     <?php if ($bundledArchive !== null): ?>
                         <div class="form-group">
@@ -3279,7 +3367,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                                             <strong>Mitgeliefertes Paket</strong>
                                             <span class="warning-badge warning-badge--success">INSTALL-PACKAGE</span>
                                         </div>
-                                        <small><?php echo htmlspecialchars(basename($bundledArchive)); ?> liegt neben setup.php und wird direkt entpackt — kein Download nötig. Das Archiv wird nach der Installation automatisch gelöscht.</small>
+                                        <small><?php echo htmlspecialchars(basename($bundledArchive)); ?> liegt neben setup.php und wird direkt entpackt, ein Download ist nicht nötig. Nach der Installation wird das Archiv gelöscht.</small>
                                     </span>
                                 </label>
                             </div>
@@ -3292,23 +3380,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                                 <input type="radio" name="git_branch" value="release" checked>
                                 <span>
                                     <div>
-                                        <strong>Letzter Release</strong>
+                                        <strong>Neueste Version (auch Beta)</strong>
                                         <span class="warning-badge warning-badge--success">EMPFOHLEN</span>
                                     </div>
-                                    <small>Stabile Version als ZIP herunterladen - empfohlen für Produktivumgebungen</small>
-                                </span>
-                            </label>
-                            <label>
-                                <input type="radio" name="git_branch" value="main">
-                                <span>
-                                    <div>
-                                        <strong>Main Branch</strong>
-                                        <span class="warning-badge">EXPERIMENTELL</span>
-                                    </div>
-                                    <small>Neueste Entwicklungsversion via Git - kann instabil sein (Git + Composer erforderlich)</small>
+                                    <small>Lädt die neueste Version von GitHub herunter, auch wenn sie noch eine Beta ist, und entpackt sie. Alle Abhängigkeiten sind enthalten.</small>
                                 </span>
                             </label>
                             <?php if ($devMode): ?>
+                                <label>
+                                    <input type="radio" name="git_branch" value="main">
+                                    <span>
+                                        <div>
+                                            <strong>Main Branch</strong>
+                                            <span class="warning-badge warning-badge--dev">DEV</span>
+                                        </div>
+                                        <small>Git-Checkout für Entwicklung. Baut nur mit Zugriff auf die privaten WebPackages (Git und Composer erforderlich).</small>
+                                    </span>
+                                </label>
                                 <label>
                                     <input type="radio" name="git_branch" value="custom" id="custom_branch_radio">
                                     <span>
@@ -3316,7 +3404,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                                             <strong>Custom Branch</strong>
                                             <span class="warning-badge warning-badge--dev">DEV</span>
                                         </div>
-                                        <small>Eigenen Branch angeben via Git · für Entwicklung (Git + Composer erforderlich)</small>
+                                        <small>Eigenen Branch per Git auschecken, nur für Entwicklung (Git und Composer erforderlich)</small>
                                     </span>
                                 </label>
                             <?php endif; ?>
@@ -3326,7 +3414,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                                 <input type="text" name="custom_branch" placeholder="z.B. feature/neue-funktion" id="custom_branch_field">
                             </div>
                         <?php endif; ?>
-                        <small>Repository: <code>github.com/EmergencyForge/intraRP</code></small>
+                        <small>Repository: <code>github.com/EmergencyForge/ignis</code></small>
                     </div>
                     <?php endif; ?>
 
@@ -3347,7 +3435,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                         <details class="field-help">
                             <summary>Was ist der Datenbank-Host?</summary>
                             <div class="help-content">
-                                Die Adresse des MySQL-Servers. Bei den meisten Hostern ist das <code>localhost</code>. Manche Anbieter nutzen eigene Adressen wie <code>db1234.hosting.de</code> — prüfen Sie die Angaben in Ihrem Hosting-Panel.
+                                Die Adresse des MySQL-Servers. Bei den meisten Hostern ist das <code>localhost</code>. Manche Anbieter nutzen eigene Adressen wie <code>db1234.hosting.de</code>. Prüfen Sie die Angaben in Ihrem Hosting-Panel.
                             </div>
                         </details>
                         <span class="validation-msg" id="db_host-error" role="alert">Datenbank-Host ist erforderlich.</span>
@@ -3356,7 +3444,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                     <div class="form-group">
                         <label for="db_port">Datenbank-Port</label>
                         <input type="text" id="db_port" name="db_port" value="3306" autocomplete="off" inputmode="numeric" pattern="[0-9]*">
-                        <small>Port des MySQL-Servers — Standard ist <code>3306</code>, nur ändern wenn dein Hoster einen anderen Port nutzt</small>
+                        <small>Port des MySQL-Servers. Standard ist <code>3306</code>, nur ändern, wenn dein Hoster einen anderen Port nutzt</small>
                     </div>
 
                     <div class="form-group">
@@ -3377,12 +3465,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
 
                     <div class="form-group">
                         <label for="db_name">Datenbank-Name *</label>
-                        <input type="text" id="db_name" name="db_name" value="intrarp" required autocomplete="off" aria-describedby="db_name-error">
+                        <input type="text" id="db_name" name="db_name" value="ignis" required autocomplete="off" aria-describedby="db_name-error">
                         <small>Name der zu verwendenden Datenbank</small>
                         <details class="field-help">
                             <summary>Muss die Datenbank schon existieren?</summary>
                             <div class="help-content">
-                                <strong>Ja</strong> — die Datenbank muss bereits auf dem Server angelegt sein, die Tabellen werden aber automatisch erstellt. Sie können eine neue Datenbank über phpMyAdmin oder das Hosting-Panel anlegen.
+                                <strong>Ja</strong>, die Datenbank muss bereits auf dem Server angelegt sein, die Tabellen werden aber automatisch erstellt. Sie können eine neue Datenbank über phpMyAdmin oder das Hosting-Panel anlegen.
                             </div>
                         </details>
                         <span class="validation-msg" id="db_name-error" role="alert">Datenbank-Name ist erforderlich.</span>
@@ -3405,29 +3493,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                     <h2 class="section-title">System-Konfiguration</h2>
 
                     <div class="form-group">
+                        <label for="server_name">Servername *</label>
+                        <input type="text" id="server_name" name="server_name" maxlength="100" required aria-describedby="server_name-error">
+                        <small>Name eures RP-Servers oder eurer Organisation. Steht in Link-Vorschauen und Dokumenten.</small>
+                        <span class="validation-msg" id="server_name-error" role="alert">Servername ist erforderlich.</span>
+                    </div>
+
+                    <div class="form-group">
                         <label for="domain">Domain *</label>
                         <input type="text" id="domain" name="domain" value="<?php echo htmlspecialchars($defaultDomain); ?>" required aria-describedby="domain-error">
-                        <small>Die Domain unter der das System erreichbar ist (ohne http/https)</small>
+                        <small>Die Domain, unter der das System erreichbar ist (ohne http/https). ıgnıs braucht HTTPS.</small>
                         <span class="validation-msg" id="domain-error" role="alert">Domain ist erforderlich.</span>
                     </div>
 
                     <div class="form-group">
-                        <label for="base_path">Base Path *</label>
+                        <label for="base_path">Basis-Pfad *</label>
                         <input type="text" id="base_path" name="base_path" value="<?php echo htmlspecialchars($defaultBasePath); ?>" required aria-describedby="base_path-error">
-                        <small>Der Pfad zur Installation (z.B. <code>/</code> für Root oder <code>/intrarp/</code> für Unterverzeichnis)</small>
+                        <small>Der Pfad zur Installation (z. B. <code>/</code> für das Hauptverzeichnis oder <code>/ignis/</code> für einen Unterordner)</small>
                         <details class="field-help">
                             <summary>Welchen Pfad soll ich eintragen?</summary>
                             <div class="help-content">
-                                Der Base Path hängt davon ab, wo die <code>setup.php</code> liegt:
+                                Der Basis-Pfad hängt davon ab, wo die <code>setup.php</code> liegt:
                                 <ul>
                                     <li>Direkt im Webroot → <code>/</code></li>
-                                    <li>Im Ordner <code>intrarp</code> → <code>/intrarp/</code></li>
+                                    <li>Im Ordner <code>ignis</code> → <code>/ignis/</code></li>
                                     <li>In einem Unterordner → <code>/ordner/unterordner/</code></li>
                                 </ul>
                                 Der Wert wurde automatisch erkannt. Ändern Sie ihn nur, wenn er nicht stimmt.
                             </div>
                         </details>
-                        <span class="validation-msg" id="base_path-error" role="alert">Base Path ist erforderlich.</span>
+                        <span class="validation-msg" id="base_path-error" role="alert">Basis-Pfad ist erforderlich.</span>
                     </div>
 
                     <div class="info-box" id="url-preview-box">
@@ -3480,7 +3575,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                         <details class="field-help">
                             <summary>Wo finde ich das Client Secret?</summary>
                             <div class="help-content">
-                                Im Discord Developer Portal unter Ihrer Applikation → <strong>OAuth2</strong> → <strong>Client Secret</strong>. Klicken Sie auf „Reset Secret" wenn Sie es noch nie kopiert haben. <strong>Achtung:</strong> Das Secret wird nur einmal angezeigt — speichern Sie es sicher ab.
+                                Im Discord Developer Portal unter Ihrer Applikation → <strong>OAuth2</strong> → <strong>Client Secret</strong>. Klicken Sie auf „Reset Secret" wenn Sie es noch nie kopiert haben. <strong>Achtung:</strong> Das Secret wird nur einmal angezeigt, speichern Sie es sicher ab.
                             </div>
                         </details>
                         <span class="validation-msg" id="discord_client_secret-error" role="alert">Discord Client Secret ist erforderlich.</span>
@@ -3554,7 +3649,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                 <ul class="setup-modal-steps">
                     <li class="setup-modal-step" data-modal-step="connect">
                         <span class="step-icon">1</span>
-                        <span>Verbindung zu GitHub...</span>
+                        <span id="modal-step-connect">Anforderungen geprüft</span>
                     </li>
                     <li class="setup-modal-step" data-modal-step="download">
                         <span class="step-icon">2</span>
@@ -3562,19 +3657,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                     </li>
                     <li class="setup-modal-step" data-modal-step="install">
                         <span class="step-icon">3</span>
-                        <span id="modal-step-install">Dateien werden installiert...</span>
+                        <span id="modal-step-install">Archiv wird entpackt...</span>
                     </li>
                     <li class="setup-modal-step" data-modal-step="composer">
                         <span class="step-icon">4</span>
-                        <span id="modal-step-composer">Composer-Pakete werden installiert...</span>
-                    </li>
-                    <li class="setup-modal-step" data-modal-step="migrate">
-                        <span class="step-icon">5</span>
-                        <span>Datenbank-Migrations werden ausgeführt...</span>
+                        <span id="modal-step-composer">Abhängigkeiten sind im Archiv enthalten</span>
                     </li>
                     <li class="setup-modal-step" data-modal-step="config">
+                        <span class="step-icon">5</span>
+                        <span>Datenbank und Konfiguration werden eingerichtet...</span>
+                    </li>
+                    <li class="setup-modal-step" data-modal-step="migrate">
                         <span class="step-icon">6</span>
-                        <span>Konfiguration wird geschrieben...</span>
+                        <span>Datenbank-Migrationen werden ausgeführt...</span>
                     </li>
                     <li class="setup-modal-step" data-modal-step="done">
                         <span class="step-icon">7</span>
@@ -3588,8 +3683,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                     <code>php composer.phar install --no-dev --optimize-autoloader</code>
                 </div>
                 <div class="setup-modal-warnings" id="modal-warnings"></div>
+                <div class="setup-modal-next" id="modal-next">
+                    <strong>So geht es weiter</strong>
+                    <ol>
+                        <li><strong>Melde dich jetzt mit Discord an.</strong> Die erste Anmeldung bekommt Administratorrechte, deshalb sofort anmelden, bevor jemand anderes die Seite aufruft.</li>
+                        <li>ıgnıs braucht HTTPS. Die Anmeldung klappt nur, wenn die Seite über https:// erreichbar ist und in der Discord-Applikation diese Redirect-URI eingetragen ist: <code data-next="redirect"></code></li>
+                        <li>Empfohlen: Stelle das Docroot deiner Domain auf <code data-next="public"></code> um. Bis dahin leitet die <code>.htaccess</code> im Installationsordner alle Anfragen dorthin weiter.</li>
+                        <li>Richte den Cron ein, damit geplante Aufgaben laufen. Entweder als System-Cron jede Minute: <code data-next="cron"></code><br>oder über einen externen Cron-Dienst, der jede Minute <code data-next="cronurl"></code> aufruft. Den Token findest du unter Einstellungen › System-Konfiguration › Technik.</li>
+                    </ol>
+                    <p>Ausführliche Anleitung: <a href="https://github.com/EmergencyForge/ignis/blob/main/INSTALL.md" target="_blank" rel="noopener noreferrer">INSTALL.md</a></p>
+                </div>
                 <div class="setup-modal-action" id="modal-action">
-                    <a href="index.php" class="btn">Weiter zum System</a>
+                    <a href="./" class="btn">Zur Anmeldung</a>
                 </div>
             </div>
         </div>
@@ -3660,7 +3765,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
 
             // ─── DOM refs ───
             const steps = document.querySelectorAll('.wizard-step');
-            const dots = []; // dots removed — using thin progress bar only
+            const dots = []; // dots removed, using thin progress bar only
             const fill = null;
             const form = document.getElementById('setup-form');
             let currentStep = 0;
@@ -3803,7 +3908,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
 
                 // Dev mode: allow skipping validation with confirmation
                 if (!valid && DEV_MODE) {
-                    if (confirm('DEV: Validierung fehlgeschlagen — trotzdem fortfahren?')) {
+                    if (confirm('DEV: Validierung fehlgeschlagen. Trotzdem fortfahren?')) {
                         return true;
                     }
                 }
@@ -4017,7 +4122,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                 var preview = document.getElementById('url-preview');
                 var redirectUri = document.getElementById('redirect-uri');
                 if (preview) preview.textContent = url || '—';
-                // intraRP's Discord-OAuth Callback ist auth/callback.php
+                // Der Discord-OAuth-Callback von ignis ist auth/callback.php
                 // (siehe src/Helpers/DiscordOAuth.php + auth/callback.php)
                 if (redirectUri) redirectUri.textContent = url ? url + 'auth/callback.php' : '—';
             }
@@ -4026,13 +4131,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
             document.getElementById('base_path').addEventListener('input', updateUrlPreview);
             updateUrlPreview();
 
+            // Installationsquelle: verstecktes Feld (Install-Package) oder Radio-Gruppe.
+            function installMode() {
+                var field = form.elements['git_branch'];
+                return (field && field.value) || 'release';
+            }
+
             // ─── Summary / confirmation step ───
             function populateSummary() {
-                var branch = form.querySelector('input[name="git_branch"]:checked')
-                    || form.querySelector('input[name="git_branch"][type="hidden"]');
-                var branchLabels = { local: 'Mitgeliefertes Paket', release: 'Letzter Release (ZIP)', main: 'Main Branch', custom: 'Custom Branch' };
-                var branchText = branchLabels[branch ? branch.value : 'release'] || 'Release';
-                if (branch && branch.value === 'custom') {
+                var mode = installMode();
+                var branchLabels = { local: 'Mitgeliefertes Paket', release: 'Neueste Version (auch Beta)', main: 'Main Branch', custom: 'Custom Branch' };
+                var branchText = branchLabels[mode] || 'Release';
+                if (mode === 'custom') {
                     var custom = document.getElementById('custom_branch_field');
                     if (custom && custom.value) branchText += ': ' + custom.value;
                 }
@@ -4041,13 +4151,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                 var dbHost = document.getElementById('db_host').value || 'localhost';
                 var dbPort = document.getElementById('db_port').value || '3306';
                 var dbUser = document.getElementById('db_user').value || 'root';
-                var dbName = document.getElementById('db_name').value || 'intrarp';
+                var dbName = document.getElementById('db_name').value || 'ignis';
                 document.getElementById('summary-db').innerHTML =
                     '<code>' + dbHost + ':' + dbPort + '</code> · Benutzer: <code>' + dbUser + '</code> · DB: <code>' + dbName + '</code>';
 
                 var url = getSystemUrl();
-                document.getElementById('summary-system').innerHTML =
-                    url ? '<code>' + url + '</code>' : '—';
+                var summarySystem = document.getElementById('summary-system');
+                summarySystem.textContent = '';
+                var serverName = document.createElement('div');
+                serverName.textContent = document.getElementById('server_name').value || '—';
+                var urlCode = document.createElement('code');
+                urlCode.textContent = url || '—';
+                summarySystem.appendChild(serverName);
+                summarySystem.appendChild(urlCode);
 
                 var discordId = document.getElementById('discord_client_id').value;
                 var masked = discordId ? discordId.substring(0, 6) + '...' : '—';
@@ -4076,13 +4192,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
             // der eigentliche Fortschritt wird am Ende anhand der Response
             // nachträglich dargestellt (error setzt den ersten möglichen
             // Fehler-Step auf 'error', done markiert alles als abgeschlossen).
-            var modalStepNames = ['connect', 'download', 'install', 'composer', 'migrate', 'config', 'done'];
+            var modalStepNames = ['connect', 'download', 'install', 'composer', 'config', 'migrate', 'done'];
             var modal = document.getElementById('setup-modal');
             var modalTitle = document.getElementById('modal-title');
             var modalError = document.getElementById('modal-error');
             var modalComposer = document.getElementById('modal-composer');
             var modalWarnings = document.getElementById('modal-warnings');
             var modalAction = document.getElementById('modal-action');
+            var modalNext = document.getElementById('modal-next');
+
+            function fillNextSteps(installDir) {
+                var url = getSystemUrl();
+                var dir = installDir || '<Installationsordner>';
+                var values = {
+                    redirect: url + 'auth/callback.php',
+                    'public': dir + '/public',
+                    cron: '* * * * * cd ' + dir + ' && php cli/intra.php cron:tick',
+                    cronurl: url + 'cron.php?token=<CRON_ENDPOINT_TOKEN>'
+                };
+                modalNext.querySelectorAll('[data-next]').forEach(function(el) {
+                    el.textContent = values[el.getAttribute('data-next')];
+                });
+                modalNext.classList.add('visible');
+            }
 
             function setModalStep(name, state) {
                 var el = document.querySelector('[data-modal-step="' + name + '"]');
@@ -4138,7 +4270,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                 return fetch(url)
                     .then(function(r) { return r.json(); })
                     .then(function(data) {
-                        if (!data || !data.phase || data.phase === 'waiting') return;
+                        if (!data || !data.phase || data.phase === 'waiting' || data.phase === 'error') return;
                         if (data.phase === lastPhase && data.phase !== 'download') return;
                         lastPhase = data.phase;
 
@@ -4174,26 +4306,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                 e.preventDefault();
                 if (!validateStep(currentStep)) return;
 
-                var branch = form.querySelector('input[name="git_branch"]:checked')
-                    || form.querySelector('input[name="git_branch"][type="hidden"]');
-                var mode = branch ? branch.value : 'release';
-                var isBundled = mode === 'release' || mode === 'local';
+                var mode = installMode();
+                var startTitle = 'Verbindung zu GitHub...';
 
-                if (!isBundled) {
+                if (mode === 'local') {
+                    document.getElementById('modal-step-download').textContent = 'Paket liegt bereit, kein Download nötig';
+                    document.getElementById('modal-step-install').textContent = 'Paket wird entpackt...';
+                    startTitle = 'Paket wird vorbereitet...';
+                } else if (mode === 'main' || mode === 'custom') {
                     document.getElementById('modal-step-download').textContent = 'Repository wird geklont...';
                     document.getElementById('modal-step-install').textContent = 'Branch wird ausgecheckt...';
-                }
-                if (isBundled) {
-                    document.getElementById('modal-step-composer').textContent = 'Im Paket enthalten';
-                }
-                if (mode === 'local') {
-                    document.getElementById('modal-step-download').textContent = 'Mitgeliefertes Paket wird entpackt...';
+                    document.getElementById('modal-step-composer').textContent = 'Composer-Pakete werden installiert...';
+                    startTitle = 'Repository wird geklont...';
                 }
 
                 modal.classList.add('visible');
                 document.body.style.overflow = 'hidden';
                 setModalStep('connect', 'active');
-                modalTitle.textContent = 'Verbindung zu GitHub...';
+                modalTitle.textContent = startTitle;
 
                 var formData = new FormData(form);
 
@@ -4227,6 +4357,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                         if (data.selfDeleted === false) {
                             modalWarnings.classList.add('visible');
                         }
+                        fillNextSteps(data.installDir);
                         modalAction.classList.add('visible');
                     } else {
                         var activeStep = document.querySelector('.setup-modal-step.active');

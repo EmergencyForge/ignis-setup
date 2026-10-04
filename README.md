@@ -5,43 +5,58 @@ Der Installationsassistent für [ignis](https://github.com/EmergencyForge/ignis)
 > [!IMPORTANT]
 > **Du willst ignis installieren?** Lade das Install-Package
 > (`ignis-<version>-install.zip`) vom [aktuellen Release](https://github.com/EmergencyForge/ignis/releases/latest)
-> herunter. Es enthält `setup.php`, die Anwendung und eine
-> Schritt-für-Schritt-Anleitung (`readme.txt`) — die Datei aus diesem Repo
-> musst du nicht mehr einzeln herunterladen.
+> herunter. Es enthält `setup.php`, die Anwendung und eine Kurzanleitung
+> (`readme.txt`). Die ausführliche Anleitung steht in der
+> [INSTALL.md](https://github.com/EmergencyForge/ignis/blob/main/INSTALL.md).
 
 ## Was dieses Repo ist
 
-Hier lebt der Quellcode von `setup.php`. Der Release-Build von ignis holt die
-Datei bei jedem Release automatisch von hier und packt sie ins Install-Package.
+Hier liegt der Quellcode von `setup.php`. Der Release-Build von ignis holt die
+Datei bei jedem Release von hier, prüft sie mit `php -l` und packt sie ins
+Install-Package.
 
-Der Assistent kennt zwei Modi:
+## Was der Assistent macht
 
-- **Install-Package** (Standard): entpackt das mitgelieferte `ignis-*.zip`
-  neben sich — kein Download nötig. Nach erfolgreicher Installation löschen
-  sich Archiv, `readme.txt` und `setup.php` selbst.
-- **Standalone**: liegt kein Archiv daneben, lädt der Assistent das aktuelle
-  Release von GitHub (alternativ main/Custom-Branch via Git, `setup.php?dev`).
+1. Prüft die Anforderungen: PHP 8.3 oder neuer, die Erweiterungen curl,
+   fileinfo, gd, intl, json, mbstring, openssl, pdo, pdo_mysql, xml und zip,
+   Schreibrechte im Zielordner.
+2. Entpackt das App-Archiv `ignis-v<version>.zip`, das neben `setup.php`
+   liegt. Fehlt es, lädt er das App-Archiv der neuesten Version von GitHub,
+   Betas eingeschlossen. Ist die GitHub-API nicht erreichbar (Abruflimit),
+   bricht er mit dem Hinweis auf das Install-Package ab.
+   `vendor/` ist im Archiv enthalten, Composer läuft nicht.
+3. Schreibt die `.env` (`APP_ENV`, `DB_*`, `DISCORD_CLIENT_ID`,
+   `DISCORD_CLIENT_SECRET`) und führt die Datenbank-Migrationen aus.
+4. Trägt System-URL, Basis-Pfad und Servername in die Tabelle `intra_config`
+   ein. Klappt das nicht, weil die Migrationen gescheitert sind, zeigt er an,
+   welche Werte nach dem ersten Start einzutragen sind.
+5. Schreibt das Lockfile `.setup-locked` und löscht App-Archiv, `readme.txt`
+   und sich selbst.
 
-In beiden Fällen führt der Wizard durch Anforderungs-Check, Datenbank,
-Domain/Base-Path und Discord-OAuth, führt die Migrations aus und schreibt die
-`.env`. Die Discord-Redirect-URI wird im System-Schritt angezeigt und muss in
-der Discord-Applikation unter **OAuth2 → Redirects** eingetragen werden.
+Einen Admin-Zugang legt der Assistent nicht an: Die erste Anmeldung über
+Discord bekommt Administratorrechte. Deshalb direkt nach dem Setup anmelden.
+
+Danach empfohlen: Docroot auf `<installationsordner>/public` umstellen und
+den Cron einrichten (`php cli/intra.php cron:tick` jede Minute oder
+`https://<host>/cron.php?token=<CRON_ENDPOINT_TOKEN>` über einen externen
+Dienst). ignis braucht HTTPS.
 
 ## Troubleshooting
 
-**„Verzeichnis nicht beschreibbar"** — der PHP-User (`www-data` o. ä.) braucht
-Schreibrechte im Setup-Verzeichnis: `chown www-data . && chmod 0775 .`
+**„Verzeichnis nicht beschreibbar“**: Der PHP-User (`www-data` o. ä.) braucht
+Schreibrechte im Zielordner: `chown www-data . && chmod 0775 .`
 
-**„Extension XY fehlt"** — Shared-Hosting: im Kundenpanel unter „PHP-Module"
-aktivieren. VPS: `apt install php8.4-<name>`, dann PHP-FPM neu starten.
+**„Fehlende PHP-Extensions“**: Auf Shared Hosting im Kundenpanel unter
+„PHP-Module“ aktivieren. Auf einem VPS z. B. `apt install php8.3-intl`, dann
+PHP-FPM neu starten.
 
-**„setup.php konnte nicht automatisch gelöscht werden"** — dann bitte manuell
-entfernen; das Lockfile `.setup-locked` verhindert zwar Re-Runs, aber die
-Datei gehört trotzdem nicht dauerhaft in den Webroot.
+**„setup.php konnte nicht automatisch gelöscht werden“**: Bitte manuell
+entfernen. Das Lockfile `.setup-locked` verhindert zwar weitere Läufe, die
+Datei gehört trotzdem nicht in den Webroot.
 
-**Migration-Warnung im Abschluss-Screen** — ignis versucht die Migrations beim
-ersten Web-Request erneut; falls auch das scheitert:
-`vendor/bin/phinx migrate -e production` im Projekt-Root.
+**Migrations-Hinweis im Abschluss**: ignis versucht die Migrationen beim
+ersten Aufruf erneut. Klappt auch das nicht: `vendor/bin/phinx migrate -e production`
+im Installationsordner.
 
 ## Entwicklung
 
@@ -49,9 +64,11 @@ ersten Web-Request erneut; falls auch das scheitert:
 php -l setup.php   # Syntax-Check (läuft als CI auf jedem Push)
 ```
 
-Zum Testen des Install-Package-Modus ein Release-ZIP als `ignis-test.zip`
-neben die `setup.php` legen.
+Zum Testen ein App-Archiv als `ignis-test.zip` neben `setup.php` legen.
+Mit `setup.php?dev` gibt es zusätzlich einen Git-Checkout von `main` oder
+einem eigenen Branch. Der baut nur mit Zugriff auf die privaten WebPackages
+und ist für echte Installationen nicht gedacht.
 
 ## Lizenz
 
-[GPL-3.0](LICENSE.md) — wie ignis selbst.
+[GPL-3.0](LICENSE.md), wie ignis selbst.
