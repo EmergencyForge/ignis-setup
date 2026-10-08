@@ -17,7 +17,7 @@ Install-Package.
 
 ## Was der Assistent macht
 
-1. Prüft die Anforderungen: PHP 8.3 oder neuer, die Erweiterungen curl,
+1. Prüft die Anforderungen: PHP ab 8.3 (getestet mit 8.3 und 8.4), die Erweiterungen curl,
    fileinfo, gd, intl, json, mbstring, openssl, pdo, pdo_mysql, xml und zip,
    Schreibrechte im Zielordner.
 2. Entpackt das App-Archiv `ignis-v<version>.zip`, das neben `setup.php`
