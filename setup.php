@@ -269,10 +269,12 @@ function parsePhpSize($size)
 }
 
 $phpLimits = [
-    'memory_limit'        => ['current' => ini_get('memory_limit'),        'recommended' => 512, 'unit' => 'M'],
-    'max_execution_time'  => ['current' => ini_get('max_execution_time'),  'recommended' => 300, 'unit' => 's'],
-    'upload_max_filesize' => ['current' => ini_get('upload_max_filesize'), 'recommended' => 256, 'unit' => 'M'],
-    'post_max_size'       => ['current' => ini_get('post_max_size'),       'recommended' => 256, 'unit' => 'M'],
+    // Werte aus der INSTALL.md von ignis. Für das Setup selbst hebt der
+    // POST-Handler Zeit- und Speicherlimit ohnehin an.
+    'memory_limit'        => ['current' => ini_get('memory_limit'),        'recommended' => 256, 'unit' => 'M'],
+    'max_execution_time'  => ['current' => ini_get('max_execution_time'),  'recommended' => 120, 'unit' => 's'],
+    'upload_max_filesize' => ['current' => ini_get('upload_max_filesize'), 'recommended' => 50,  'unit' => 'M'],
+    'post_max_size'       => ['current' => ini_get('post_max_size'),       'recommended' => 55,  'unit' => 'M'],
 ];
 
 $phpLimitsOk = true;
@@ -297,6 +299,12 @@ foreach ($phpLimits as $key => $limit) {
 
 $curlAvailable = function_exists('curl_init');
 $allowUrlFopen = (bool) ini_get('allow_url_fopen');
+
+// Hinter einem Proxy (Cloudflare, Plesk mit nginx davor) kommt HTTPS nur
+// als Header an. Lokal zum Testen ist http in Ordnung.
+$requestIsHttps = (!empty($_SERVER['HTTPS']) && strtolower((string) $_SERVER['HTTPS']) !== 'off')
+    || strtolower((string) ($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')) === 'https';
+$requestIsLocal = in_array(parse_url('//' . ($_SERVER['HTTP_HOST'] ?? ''), PHP_URL_HOST), ['localhost', '127.0.0.1', '[::1]'], true);
 
 /**
  * Mitgeliefertes App-Archiv neben setup.php suchen (Install-Package).
@@ -1311,6 +1319,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
         }
         // Setup-Log aus der Session löschen (enthält ggf. Pfade)
         unset($_SESSION['setup_log']);
+    }
+
+    // ─── Schritt H: .env von außen abrufbar? ────────────────────────
+    // Die .htaccess im Installationsordner sperrt sie nur unter Apache mit
+    // AllowOverride. nginx liefert sie sonst samt Passwörtern aus.
+    if (empty($errors)) {
+        $envUrl = ($requestIsHttps ? 'https' : 'http') . '://' . $systemUrl . $basePath . '.env';
+        $probe  = httpGet($envUrl, null, 5);
+        if ($probe['ok'] && str_contains((string) ($probe['body'] ?? ''), 'DB_PASS=')) {
+            $warnings[] = 'Achtung: Deine .env ist von außen abrufbar (' . $envUrl . '). Darin stehen Datenbank-Passwort und Discord-Secret. '
+                . 'Dein Webserver beachtet die .htaccess nicht, unter nginx ist das immer so. Stell das Hauptverzeichnis der Domain sofort auf den Ordner public/ um '
+                . 'oder lass deinen Hoster AllowOverride All setzen. War die Datei länger offen, ändere danach Datenbank-Passwort und Discord-Secret.';
+            setupLog('.env öffentlich erreichbar: ' . $envUrl);
+        }
     }
 
     writeProgress(empty($errors) ? 'done' : 'error', empty($errors) ? 'Setup abgeschlossen!' : implode('; ', $errors), 100);
@@ -3329,13 +3351,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canProceed && !isset($_POST['actio
                     <!-- PHP-Limits -->
                     <?php if (!$phpLimitsOk): ?>
                         <div class="alert alert-warning">
-                            <strong>PHP-Konfiguration anpassen empfohlen.</strong> Das App-Archiv ist rund 100 MB groß.
+                            <strong>PHP-Konfiguration anpassen empfohlen.</strong> Mit kleineren Werten scheitern später Uploads und PDF-Erzeugung.
                             <ul style="margin-top: var(--space-xs); margin-left: var(--space-lg);">
                                 <?php foreach ($phpLimitWarnings as $w): ?>
                                     <li><code><?php echo $w; ?></code></li>
                                 <?php endforeach; ?>
                             </ul>
                             <small style="display: block; margin-top: var(--space-xs); opacity: 0.8;">Anpassung in <code>php.ini</code> oder <code>.htaccess</code>.</small>
+                        </div>
+                    <?php endif; ?>
+
+                    <?php if (!$requestIsHttps && !$requestIsLocal): ?>
+                        <div class="alert alert-warning">
+                            <strong>Diese Seite läuft ohne HTTPS.</strong> Datenbank-Passwort und Discord-Secret würden unverschlüsselt übertragen, und die Anmeldung per Discord klappt später nur über https://.
+                            <small style="display: block; margin-top: var(--space-xs); opacity: 0.8;">Aktiviere im Hosting-Panel ein Zertifikat (meist kostenlos über Let's Encrypt) und ruf den Assistenten danach über <code>https://</code> auf.</small>
                         </div>
                     <?php endif; ?>
 

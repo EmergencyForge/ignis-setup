@@ -19,7 +19,7 @@ Install-Package.
 
 1. Prüft die Anforderungen: PHP ab 8.3 (getestet mit 8.3 und 8.4), die Erweiterungen curl,
    fileinfo, gd, intl, json, mbstring, openssl, pdo, pdo_mysql, xml und zip,
-   Schreibrechte im Zielordner.
+   Schreibrechte im Zielordner. Läuft die Seite ohne HTTPS, weist er darauf hin.
 2. Entpackt das App-Archiv `ignis-v<version>.zip`, das neben `setup.php`
    liegt. Fehlt es, lädt er das App-Archiv der neuesten Version von GitHub,
    Betas eingeschlossen. Ist die GitHub-API nicht erreichbar (Abruflimit),
@@ -32,6 +32,9 @@ Install-Package.
    welche Werte nach dem ersten Start einzutragen sind.
 5. Schreibt das Lockfile `.setup-locked` und löscht App-Archiv, `readme.txt`
    und sich selbst.
+6. Ruft zum Schluss die eigene `.env` über die Domain ab. Kommt sie zurück
+   (nginx oder Apache ohne `AllowOverride`), warnt er deutlich und nennt die
+   Abhilfe.
 
 Einen Admin-Zugang legt der Assistent nicht an: Die erste Anmeldung über
 Discord bekommt Administratorrechte. Deshalb direkt nach dem Setup anmelden.
